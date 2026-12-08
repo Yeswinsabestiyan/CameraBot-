@@ -145,12 +145,30 @@ DEFAULT_CALIBRATION_OFFSETS = {name: 0.0 for name in RIGHT_ARM_JOINTS}
 def ensure_pose_landmarker_model(model_path=MEDIAPIPE_MODEL_PATH):
     """Return absolute path to the MediaPipe pose landmarker model, downloading if missing."""
     abs_path = os.path.abspath(model_path)
-    if not os.path.exists(abs_path):
-        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    if os.path.exists(abs_path) and os.path.getsize(abs_path) > 0:
+        return abs_path
+
+    tmp_path = f"{abs_path}.tmp"
+    try:
+        parent_dir = os.path.dirname(abs_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         print(f"Downloading MediaPipe model to: {abs_path}")
-        urllib.request.urlretrieve(MEDIAPIPE_MODEL_URL, abs_path)
+        urllib.request.urlretrieve(MEDIAPIPE_MODEL_URL, tmp_path)
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError("Downloaded model file is empty.")
+        os.replace(tmp_path, abs_path)
         print("MediaPipe model downloaded.")
-    return abs_path
+        return abs_path
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise RuntimeError(
+            f"MediaPipe pose model unavailable at '{abs_path}' and download failed: {exc}"
+        ) from exc
 
 
 # ===================== MUJOCO ROBOT CONTROLLER =====================

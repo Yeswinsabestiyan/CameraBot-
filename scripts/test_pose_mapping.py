@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import time
+from unittest import mock
 
 import mujoco
 import numpy as np
@@ -32,6 +33,7 @@ from g1_common import (  # noqa: E402
     check_landmark_visibility,
     compute_calibration_offsets,
     compute_raw_arm_angles,
+    ensure_pose_landmarker_model,
     load_calibration,
     map_pose_to_joints,
     save_calibration,
@@ -284,12 +286,28 @@ def test_recording_and_replay(controller):
     print("  PASS: CSV session recording and headless MuJoCo replay verified")
 
 
+def test_error_handling():
+    print("\n=== F. ERROR HANDLING VALIDATION ===")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        missing_model = os.path.join(tmpdir, "missing_pose_landmarker.task")
+        with mock.patch("urllib.request.urlretrieve", side_effect=OSError("offline")):
+            try:
+                ensure_pose_landmarker_model(missing_model)
+                raise AssertionError("Expected RuntimeError when model download fails")
+            except RuntimeError as exc:
+                assert "unavailable" in str(exc).lower()
+        assert not os.path.exists(missing_model)
+        assert not os.path.exists(f"{missing_model}.tmp")
+    print("  PASS: Missing/offline MediaPipe model raises clear RuntimeError without temp leftovers")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
     test_angle_mapping_validation(controller)
     test_calibration_validation(controller)
     test_recording_and_replay(controller)
+    test_error_handling()
     print("\n=== ALL PART 1 AUTOMATED VALIDATIONS PASSED ===")
 
 

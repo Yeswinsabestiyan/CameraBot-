@@ -73,10 +73,11 @@ CSV_HEADER = [
 
 
 class SessionRecorder:
-    """Lightweight CSV session recorder storing landmarks, raw angles, targets, and status."""
+    """Thread-safe CSV session recorder storing landmarks, raw angles, targets, and status."""
 
     def __init__(self, recordings_dir=RECORDINGS_DIR):
         self.recordings_dir = os.path.abspath(recordings_dir)
+        self._lock = threading.Lock()
         self.file_handle = None
         self.writer = None
         self.file_path = None
@@ -85,66 +86,70 @@ class SessionRecorder:
 
     @property
     def is_recording(self):
-        return self.writer is not None
+        with self._lock:
+            return self.writer is not None
 
     def start(self):
-        if self.is_recording:
+        with self._lock:
+            if self.writer is not None:
+                return self.file_path
+            os.makedirs(self.recordings_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.file_path = os.path.join(self.recordings_dir, f"session_{stamp}.csv")
+            self.file_handle = open(self.file_path, "w", newline="", encoding="utf-8")
+            self.writer = csv.writer(self.file_handle)
+            self.writer.writerow(CSV_HEADER)
+            self.start_time = time.perf_counter()
+            self.row_count = 0
+            print(f"\n[REC] Recording started: {self.file_path}")
             return self.file_path
-        os.makedirs(self.recordings_dir, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.file_path = os.path.join(self.recordings_dir, f"session_{stamp}.csv")
-        self.file_handle = open(self.file_path, "w", newline="", encoding="utf-8")
-        self.writer = csv.writer(self.file_handle)
-        self.writer.writerow(CSV_HEADER)
-        self.start_time = time.perf_counter()
-        self.row_count = 0
-        print(f"\n[REC] Recording started: {self.file_path}")
-        return self.file_path
 
     def log_frame(self, world_landmarks, raw_angles, targets, tracking_valid):
-        if not self.is_recording:
-            return
-        ts = time.perf_counter() - self.start_time
-        if tracking_valid and world_landmarks is not None and raw_angles is not None:
-            s = get_landmark_3d(world_landmarks, RIGHT_SHOULDER)
-            e = get_landmark_3d(world_landmarks, RIGHT_ELBOW)
-            w = get_landmark_3d(world_landmarks, RIGHT_WRIST)
-            lm_vals = [
-                f"{s[0]:.6f}", f"{s[1]:.6f}", f"{s[2]:.6f}",
-                f"{e[0]:.6f}", f"{e[1]:.6f}", f"{e[2]:.6f}",
-                f"{w[0]:.6f}", f"{w[1]:.6f}", f"{w[2]:.6f}",
-                f"{raw_angles['right_shoulder_pitch_joint']:.6f}",
-                f"{raw_angles['right_shoulder_roll_joint']:.6f}",
-                f"{raw_angles['right_elbow_joint']:.6f}",
-            ]
-            status = "TRACKING"
-        else:
-            lm_vals = ["nan"] * 12
-            status = "TRACKING_LOST"
+        with self._lock:
+            if self.writer is None:
+                return
+            ts = time.perf_counter() - self.start_time
+            if tracking_valid and world_landmarks is not None and raw_angles is not None:
+                s = get_landmark_3d(world_landmarks, RIGHT_SHOULDER)
+                e = get_landmark_3d(world_landmarks, RIGHT_ELBOW)
+                w = get_landmark_3d(world_landmarks, RIGHT_WRIST)
+                lm_vals = [
+                    f"{s[0]:.6f}", f"{s[1]:.6f}", f"{s[2]:.6f}",
+                    f"{e[0]:.6f}", f"{e[1]:.6f}", f"{e[2]:.6f}",
+                    f"{w[0]:.6f}", f"{w[1]:.6f}", f"{w[2]:.6f}",
+                    f"{raw_angles['right_shoulder_pitch_joint']:.6f}",
+                    f"{raw_angles['right_shoulder_roll_joint']:.6f}",
+                    f"{raw_angles['right_elbow_joint']:.6f}",
+                ]
+                status = "TRACKING"
+            else:
+                lm_vals = ["nan"] * 12
+                status = "TRACKING_LOST"
 
-        row = [
-            f"{ts:.6f}",
-            *lm_vals,
-            f"{targets['right_shoulder_pitch_joint']:.6f}",
-            f"{targets['right_shoulder_roll_joint']:.6f}",
-            f"{targets['right_shoulder_yaw_joint']:.6f}",
-            f"{targets['right_elbow_joint']:.6f}",
-            f"{targets['right_wrist_roll_joint']:.6f}",
-            status,
-        ]
-        self.writer.writerow(row)
-        self.row_count += 1
+            row = [
+                f"{ts:.6f}",
+                *lm_vals,
+                f"{targets['right_shoulder_pitch_joint']:.6f}",
+                f"{targets['right_shoulder_roll_joint']:.6f}",
+                f"{targets['right_shoulder_yaw_joint']:.6f}",
+                f"{targets['right_elbow_joint']:.6f}",
+                f"{targets['right_wrist_roll_joint']:.6f}",
+                status,
+            ]
+            self.writer.writerow(row)
+            self.row_count += 1
 
     def stop(self):
-        if not self.is_recording:
-            return None
-        path = self.file_path
-        rows = self.row_count
-        self.file_handle.close()
-        self.file_handle = None
-        self.writer = None
-        print(f"\n[REC] Recording stopped ({rows} rows): {path}")
-        return path
+        with self._lock:
+            if self.writer is None:
+                return None
+            path = self.file_path
+            rows = self.row_count
+            self.file_handle.close()
+            self.file_handle = None
+            self.writer = None
+            print(f"\n[REC] Recording stopped ({rows} rows): {path}")
+            return path
 
 
 def main(record_on_start=False):
@@ -191,171 +196,179 @@ def main(record_on_start=False):
 
     def vision_thread():
         nonlocal running
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            print("Error: Could not open webcam")
-            running = False
-            return
+        cap = None
+        detector = None
+        try:
+            cap = cv2.VideoCapture(0)
+            if not cap.isOpened():
+                print("Error: Could not open webcam")
+                running = False
+                return
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            cap.set(cv2.CAP_PROP_FPS, 30)
 
-        mp_model_path = ensure_pose_landmarker_model()
-        base_options = mp_python.BaseOptions(model_asset_path=mp_model_path)
-        options = vision.PoseLandmarkerOptions(
-            base_options=base_options,
-            running_mode=vision.RunningMode.VIDEO,
-            num_poses=1,
-            min_pose_detection_confidence=0.5,
-            min_pose_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
-            output_segmentation_masks=False,
-        )
-
-        detector = vision.PoseLandmarker.create_from_options(options)
-        start_t = time.perf_counter()
-        prev_t = start_t
-        last_ts_ms = -1
-        fps = 0.0
-
-        while running:
-            ret, frame = cap.read()
-            if not ret:
-                time.sleep(0.01)
-                continue
-
-            frame = cv2.flip(frame, 1)
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-
-            ts_ms = int((time.perf_counter() - start_t) * 1000.0)
-            if ts_ms <= last_ts_ms:
-                ts_ms = last_ts_ms + 1
-            last_ts_ms = ts_ms
-
-            detection_result = detector.detect_for_video(mp_image, ts_ms)
-            display_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
-
-            image_landmarks = detection_result.pose_landmarks[0] if detection_result.pose_landmarks else None
-            world_landmarks = (
-                detection_result.pose_world_landmarks[0]
-                if detection_result.pose_world_landmarks
-                else None
+            mp_model_path = ensure_pose_landmarker_model()
+            base_options = mp_python.BaseOptions(model_asset_path=mp_model_path)
+            options = vision.PoseLandmarkerOptions(
+                base_options=base_options,
+                running_mode=vision.RunningMode.VIDEO,
+                num_poses=1,
+                min_pose_detection_confidence=0.5,
+                min_pose_presence_confidence=0.5,
+                min_tracking_confidence=0.5,
+                output_segmentation_masks=False,
             )
 
-            valid_pose = (
-                image_landmarks is not None
-                and world_landmarks is not None
-                and check_landmark_visibility(image_landmarks, world_landmarks)
-            )
+            detector = vision.PoseLandmarker.create_from_options(options)
+            start_t = time.perf_counter()
+            prev_t = start_t
+            last_ts_ms = -1
+            fps = 0.0
 
-            if image_landmarks is not None:
-                drawing_utils.draw_landmarks(
-                    display_frame,
-                    image_landmarks,
-                    connections=PoseLandmarksConnections.POSE_LANDMARKS,
+            while running:
+                ret, frame = cap.read()
+                if not ret:
+                    time.sleep(0.01)
+                    continue
+
+                frame = cv2.flip(frame, 1)
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+
+                ts_ms = int((time.perf_counter() - start_t) * 1000.0)
+                if ts_ms <= last_ts_ms:
+                    ts_ms = last_ts_ms + 1
+                last_ts_ms = ts_ms
+
+                detection_result = detector.detect_for_video(mp_image, ts_ms)
+                display_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
+
+                image_landmarks = detection_result.pose_landmarks[0] if detection_result.pose_landmarks else None
+                world_landmarks = (
+                    detection_result.pose_world_landmarks[0]
+                    if detection_result.pose_world_landmarks
+                    else None
                 )
-                h, w = display_frame.shape[:2]
-                for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
-                    lm = image_landmarks[idx]
-                    x, y = int(lm.x * w), int(lm.y * h)
-                    color = (0, 255, 0) if valid_pose else (0, 0, 255)
-                    cv2.circle(display_frame, (x, y), 10, color, -1)
 
-            # Deliver latest frame status to control loop (drop stale item if full)
-            payload = (world_landmarks if valid_pose else None, valid_pose)
-            if pose_queue.full():
+                valid_pose = (
+                    image_landmarks is not None
+                    and world_landmarks is not None
+                    and check_landmark_visibility(image_landmarks, world_landmarks)
+                )
+
+                if image_landmarks is not None:
+                    drawing_utils.draw_landmarks(
+                        display_frame,
+                        image_landmarks,
+                        connections=PoseLandmarksConnections.POSE_LANDMARKS,
+                    )
+                    h, w = display_frame.shape[:2]
+                    for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+                        lm = image_landmarks[idx]
+                        x, y = int(lm.x * w), int(lm.y * h)
+                        color = (0, 255, 0) if valid_pose else (0, 0, 255)
+                        cv2.circle(display_frame, (x, y), 10, color, -1)
+
+                # Deliver latest frame status to control loop (drop stale item if full)
+                payload = (world_landmarks if valid_pose else None, valid_pose)
+                if pose_queue.full():
+                    try:
+                        pose_queue.get_nowait()
+                    except queue.Empty:
+                        pass
                 try:
-                    pose_queue.get_nowait()
-                except queue.Empty:
+                    pose_queue.put_nowait(payload)
+                except queue.Full:
                     pass
-            try:
-                pose_queue.put_nowait(payload)
-            except queue.Full:
-                pass
 
-            # Lightweight FPS computation
-            now_t = time.perf_counter()
-            dt = now_t - prev_t
-            prev_t = now_t
-            if dt > 0:
-                inst_fps = 1.0 / dt
-                fps = inst_fps if fps == 0.0 else (0.9 * fps + 0.1 * inst_fps)
+                # Lightweight FPS computation
+                now_t = time.perf_counter()
+                dt = now_t - prev_t
+                prev_t = now_t
+                if dt > 0:
+                    inst_fps = 1.0 / dt
+                    fps = inst_fps if fps == 0.0 else (0.9 * fps + 0.1 * inst_fps)
 
-            with hud_lock:
-                is_cal = hud_state["calibrating"]
-                is_rec = hud_state["recording"]
-                p_deg = hud_state["pitch_deg"]
-                r_deg = hud_state["roll_deg"]
-                e_deg = hud_state["elbow_deg"]
+                with hud_lock:
+                    is_cal = hud_state["calibrating"]
+                    is_rec = hud_state["recording"]
+                    p_deg = hud_state["pitch_deg"]
+                    r_deg = hud_state["roll_deg"]
+                    e_deg = hud_state["elbow_deg"]
 
-            if valid_pose:
+                if valid_pose:
+                    cv2.putText(
+                        display_frame,
+                        f"Pitch: {p_deg:+.1f} deg | Roll: {r_deg:+.1f} deg | Elbow: {e_deg:+.1f} deg",
+                        (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65,
+                        (0, 255, 0),
+                        2,
+                    )
+                else:
+                    cv2.putText(
+                        display_frame,
+                        "TRACKING LOST - Arm frozen (show right arm)",
+                        (10, 35),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8,
+                        (0, 0, 255),
+                        2,
+                    )
+
+                if is_cal:
+                    cv2.putText(
+                        display_frame,
+                        "CALIBRATING: Hold right arm naturally at your side...",
+                        (10, 70),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        (0, 255, 255),
+                        2,
+                    )
+
+                if is_rec:
+                    cv2.putText(
+                        display_frame,
+                        "REC",
+                        (display_frame.shape[1] - 90, 35),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8,
+                        (0, 0, 255),
+                        2,
+                    )
+
                 cv2.putText(
                     display_frame,
-                    f"Pitch: {p_deg:+.1f} deg | Roll: {r_deg:+.1f} deg | Elbow: {e_deg:+.1f} deg",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (0, 255, 0),
-                    2,
-                )
-            else:
-                cv2.putText(
-                    display_frame,
-                    "TRACKING LOST - Arm frozen (show right arm)",
-                    (10, 35),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0, 0, 255),
-                    2,
-                )
-
-            if is_cal:
-                cv2.putText(
-                    display_frame,
-                    "CALIBRATING: Hold right arm naturally at your side...",
-                    (10, 70),
+                    f"FPS: {fps:.1f}",
+                    (10, display_frame.shape[0] - 20),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
-                    (0, 255, 255),
+                    (255, 255, 255),
                     2,
                 )
 
-            if is_rec:
-                cv2.putText(
-                    display_frame,
-                    "REC",
-                    (display_frame.shape[1] - 90, 35),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0, 0, 255),
-                    2,
-                )
-
-            cv2.putText(
-                display_frame,
-                f"FPS: {fps:.1f}",
-                (10, display_frame.shape[0] - 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255, 255, 255),
-                2,
-            )
-
-            cv2.imshow("MediaPipe Pose - CameraBot Part 1", display_frame)
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
-                running = False
-                break
-            elif key in (ord("c"), ord("C")):
-                start_calibration()
-            elif key in (ord("r"), ord("R")):
-                toggle_recording()
-
-        cap.release()
-        cv2.destroyAllWindows()
-        detector.close()
+                cv2.imshow("MediaPipe Pose - CameraBot Part 1", display_frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    running = False
+                    break
+                elif key in (ord("c"), ord("C")):
+                    start_calibration()
+                elif key in (ord("r"), ord("R")):
+                    toggle_recording()
+        except Exception as exc:
+            print(f"\nError in webcam/MediaPipe vision pipeline: {exc}")
+            running = False
+        finally:
+            if cap is not None:
+                cap.release()
+            cv2.destroyAllWindows()
+            if detector is not None:
+                detector.close()
 
     def key_callback(key):
         nonlocal running

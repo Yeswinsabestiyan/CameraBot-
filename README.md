@@ -165,3 +165,11 @@ python scripts\replay_session.py --list
 - **Fixed-base standing:** The G1 pelvis is fixed to the world (`pos="0 0 0.793"`) so the robot does not fall while Part 1 focuses on upper-body arm imitation (locomotion and balancing are out of scope).
 - **Unobservable DOFs:** With only 3 tracked landmarks (shoulder, elbow, wrist), `right_shoulder_yaw_joint` and `right_wrist_roll_joint` cannot be observed reliably and are held at `0.0 rad` during webcam tracking (both remain controllable via keyboard in `keyboard_control_right_arm.py`).
 - **Single-arm tracking & no gripper/collision avoidance yet:** Only the right arm is tracked; object grasping and self-collision safety belong to Part 2.
+
+## 14. Part 2 Development Boundary
+
+- **Part 1 Baseline (`v1.0`):** Part 1 is the stable right-arm webcam tracking and MuJoCo teleoperation baseline.
+- **Planned Part 2 Scope:** Part 2 will add a gripper, table, cup, MediaPipe hand tracking, grasp logic, and body-collision / joint-speed safety limits.
+- **Compatibility Requirement:** Any new Part 2 features must preserve and must not break existing Part 1 tracking, keyboard control, standing stabilization, calibration, or recording/replay functionality.
+- **Workflow Separation:** Part 2 development will take place separately in Claude Code starting from this `v1.0` baseline.
+

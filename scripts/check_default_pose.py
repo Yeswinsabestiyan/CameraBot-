@@ -36,4 +36,4 @@ print("\n=== Joint actuatorfrcrange (from MJCF) ===")
 for i in range(model.njnt):
     name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i)
     if "right_" in name and ("shoulder" in name or "elbow" in name or "wrist" in name):
-        print(f"  {name}: actfrclimited={model.jnt_actfrclimited[i]}, actuatorfrcrange={model.jnt_actuatorfrcrange[i]}")
+        print(f"  {name}: actfrclimited={model.jnt_actfrclimited[i]}, actfrcrange={model.jnt_actfrcrange[i]}")
