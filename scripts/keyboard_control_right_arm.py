@@ -17,8 +17,14 @@ if SCRIPTS_DIR not in sys.path:
 from g1_common import (  # noqa: E402
     G1RobotController,
     RIGHT_ARM_JOINTS,
+    RIGHT_GRIPPER_JOINTS,
+    RIGHT_CONTROL_JOINTS,
     RIGHT_ARM_KD,
     RIGHT_ARM_KP,
+    RIGHT_GRIPPER_KD,
+    RIGHT_GRIPPER_KP,
+    GRIPPER_OPEN_POS,
+    GRIPPER_CLOSED_POS,
 )
 
 STEP_SIZE = 0.05  # radians per key press (~2.9 deg)
@@ -35,6 +41,8 @@ KEY_MAP = {
     88: ("right_elbow_joint", -1),           # X - bend/flex
     67: ("right_wrist_roll_joint", +1),      # C - roll one way
     86: ("right_wrist_roll_joint", -1),      # V - roll other way
+    66: "GRIPPER_OPEN",                      # B - open gripper
+    78: "GRIPPER_CLOSE",                     # N - close gripper
     32: "RESET",                             # SPACE
     256: "EXIT",                             # ESC
 }
@@ -42,7 +50,7 @@ KEY_MAP = {
 
 def print_controls(controller):
     print("\n" + "=" * 65)
-    print("G1 RIGHT ARM KEYBOARD CONTROL (FIXED-BASE STANDING)")
+    print("G1 RIGHT ARM + GRIPPER KEYBOARD CONTROL (FIXED-BASE STANDING)")
     print("=" * 65)
     print("Controls:")
     print("  W/S : Shoulder Pitch  (+backward / -forward raise)")
@@ -50,14 +58,21 @@ def print_controls(controller):
     print("  Q/E : Shoulder Yaw    (manual yaw test)")
     print("  Z/X : Elbow           (+extend / -flex)")
     print("  C/V : Wrist Roll      (manual wrist roll test)")
-    print("  SPACE: Reset right arm targets to 0.0 rad")
+    print("  B   : Gripper Open    (both fingers)")
+    print("  N   : Gripper Close   (both fingers)")
+    print("  SPACE: Reset right arm + gripper targets to neutral")
     print("  ESC  : Exit")
     print("=" * 65)
     print(f"Step size: {STEP_SIZE:.3f} rad ({np.degrees(STEP_SIZE):.1f} deg)")
-    for name in RIGHT_ARM_JOINTS:
+    print(f"Gripper: open={GRIPPER_OPEN_POS:.3f}m, closed={GRIPPER_CLOSED_POS:.3f}m")
+    for name in RIGHT_CONTROL_JOINTS:
+        if name in RIGHT_ARM_JOINTS:
+            kp, kd = RIGHT_ARM_KP[name], RIGHT_ARM_KD[name]
+        else:
+            kp, kd = RIGHT_GRIPPER_KP[name], RIGHT_GRIPPER_KD[name]
         print(
             f"  {name}: range={controller.joint_ranges[name]}, "
-            f"Kp={RIGHT_ARM_KP[name]}, Kd={RIGHT_ARM_KD[name]}, "
+            f"Kp={kp}, Kd={kd}, "
             f"force_limit={controller.actuator_force_limits[name]}"
         )
     print()
@@ -68,6 +83,7 @@ def main():
     print(f"Loaded model from: {controller.model_path}")
 
     target_positions = {name: 0.0 for name in RIGHT_ARM_JOINTS}
+    target_positions.update({name: GRIPPER_OPEN_POS for name in RIGHT_GRIPPER_JOINTS})
     controller.reset_to_standing_pose(right_arm_pose=target_positions)
 
     print_controls(controller)
@@ -83,7 +99,9 @@ def main():
         elif key == 32:  # SPACE
             for name in RIGHT_ARM_JOINTS:
                 target_positions[name] = 0.0
-            print("\nReset right arm targets to 0.0 rad.")
+            for name in RIGHT_GRIPPER_JOINTS:
+                target_positions[name] = GRIPPER_OPEN_POS
+            print("\nReset right arm + gripper targets to neutral.")
         elif key in KEY_MAP:
             action = KEY_MAP[key]
             if isinstance(action, tuple):
@@ -92,6 +110,14 @@ def main():
                     target_positions[joint_name] + direction * STEP_SIZE,
                     joint_name,
                 )
+            elif action == "GRIPPER_OPEN":
+                for name in RIGHT_GRIPPER_JOINTS:
+                    target_positions[name] = GRIPPER_OPEN_POS
+                print("\nGripper OPEN")
+            elif action == "GRIPPER_CLOSE":
+                for name in RIGHT_GRIPPER_JOINTS:
+                    target_positions[name] = GRIPPER_CLOSED_POS
+                print("\nGripper CLOSE")
 
     with mujoco.viewer.launch_passive(controller.model, controller.data, key_callback=key_callback) as viewer:
         viewer.cam.distance = 2.5
@@ -108,7 +134,7 @@ def main():
             current_time = time.time()
             if current_time - last_print_time > 0.1:
                 print("\r", end="")
-                for name in RIGHT_ARM_JOINTS:
+                for name in RIGHT_CONTROL_JOINTS:
                     qpos_idx = controller.qpos_indices[name]
                     current = controller.data.qpos[qpos_idx]
                     target = target_positions[name]

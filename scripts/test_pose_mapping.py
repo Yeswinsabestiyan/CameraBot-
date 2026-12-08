@@ -65,8 +65,10 @@ def test_model_validation():
 
     floating_jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "floating_base_joint")
     assert floating_jid < 0, "floating_base_joint must be removed for fixed-base standing"
-    assert m.nq == 23 and m.nv == 23 and m.njnt == 23 and m.nu == 23
-    assert m.nmesh == 29, f"Expected 29 meshes, got {m.nmesh}"
+    # 25 DOFs: 23 original + 2 gripper (right_dex1_finger_joint_1, right_dex1_finger_joint_2)
+    assert m.nq == 25 and m.nv == 25 and m.njnt == 25 and m.nu == 25
+    # 33 meshes: 29 original + 4 Dex1 gripper meshes
+    assert m.nmesh == 33, f"Expected 33 meshes, got {m.nmesh}"
     assert os.path.exists(MEDIAPIPE_MODEL_PATH), f"Missing MediaPipe model: {MEDIAPIPE_MODEL_PATH}"
 
     for name in RIGHT_ARM_JOINTS:
@@ -83,7 +85,7 @@ def test_model_validation():
         controller.step(neutral_arm)
     p1 = d.xpos[pelvis_bid].copy()
     assert np.allclose(p1, p0, atol=1e-6), f"Pelvis moved: {p0} -> {p1}"
-    print(f"  PASS: Fixed pelvis at {np.round(p1, 4)}, 29 meshes loaded, 23 DOFs, stiffness=0")
+    print(f"  PASS: Fixed pelvis at {np.round(p1, 4)}, 33 meshes loaded, 25 DOFs, stiffness=0")
     return controller
 
 
