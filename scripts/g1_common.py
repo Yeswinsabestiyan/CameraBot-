@@ -1,0 +1,501 @@
+"""
+Shared constants, MuJoCo G1 controller, 3D pose-to-joint mapping, and calibration utilities
+for CameraBot Part 1.
+"""
+import json
+import os
+import urllib.request
+
+import mujoco
+import numpy as np
+
+# ===================== PROJECT PATHS =====================
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPTS_DIR, ".."))
+MODEL_PATH = os.path.join(PROJECT_ROOT, "assets", "g1_23dof.xml")
+MEDIAPIPE_MODEL_PATH = os.path.join(SCRIPTS_DIR, "pose_landmarker_lite.task")
+CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "neutral_pose.json")
+RECORDINGS_DIR = os.path.join(PROJECT_ROOT, "recordings")
+
+MEDIAPIPE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+)
+
+# ===================== MEDIAPIPE LANDMARK INDICES =====================
+# Because the webcam frame is horizontally mirrored (cv2.flip(frame, 1)),
+# the user's real right arm appears on the right half of the image and is
+# detected by MediaPipe under anatomical-left indices 11, 13, 15.
+RIGHT_SHOULDER = 11
+RIGHT_ELBOW = 13
+RIGHT_WRIST = 15
+LEFT_SHOULDER = 12
+LEFT_ELBOW = 14
+LEFT_WRIST = 16
+
+MIN_VECTOR_NORM = 1e-4
+
+# ===================== G1 JOINT DEFINITIONS =====================
+RIGHT_ARM_JOINTS = [
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint",
+    "right_wrist_roll_joint",
+]
+
+# In g1_23dof.xml, at right_elbow_joint == 0.0 the forearm points forward (+X)
+# at an interior angle of ~100.6 deg (1.756 rad) from the upper arm.
+# Straightening the arm (interior angle == pi) corresponds to right_elbow_joint ~= +1.386 rad,
+# while a natural relaxed hanging elbow (~172 deg) is ~+1.25 rad.
+ELBOW_STRAIGHT_OFFSET = 1.756
+G1_NEUTRAL_RIGHT_ELBOW = 1.25
+
+DEFAULT_RIGHT_ARM_HANGING = {
+    "right_shoulder_pitch_joint": 0.0,
+    "right_shoulder_roll_joint": 0.0,
+    "right_shoulder_yaw_joint": 0.0,
+    "right_elbow_joint": G1_NEUTRAL_RIGHT_ELBOW,
+    "right_wrist_roll_joint": 0.0,
+}
+
+# Safe standing pose for all 18 non-tracked joints (12 leg, 1 waist, 5 left arm).
+# Legs at 0.0 place foot contact spheres ~1.1 mm above floor (z = 0) with zero collision.
+# Left arm uses slight outward roll (+0.15 rad) and relaxed elbow (+1.25 rad) so it hangs naturally.
+SAFE_STANDING_POSE = {
+    "left_hip_pitch_joint": 0.0,
+    "left_hip_roll_joint": 0.0,
+    "left_hip_yaw_joint": 0.0,
+    "left_knee_joint": 0.0,
+    "left_ankle_pitch_joint": 0.0,
+    "left_ankle_roll_joint": 0.0,
+    "right_hip_pitch_joint": 0.0,
+    "right_hip_roll_joint": 0.0,
+    "right_hip_yaw_joint": 0.0,
+    "right_knee_joint": 0.0,
+    "right_ankle_pitch_joint": 0.0,
+    "right_ankle_roll_joint": 0.0,
+    "waist_yaw_joint": 0.0,
+    "left_shoulder_pitch_joint": 0.0,
+    "left_shoulder_roll_joint": 0.15,
+    "left_shoulder_yaw_joint": 0.0,
+    "left_elbow_joint": 1.25,
+    "left_wrist_roll_joint": 0.0,
+}
+
+RIGHT_ARM_KP = {
+    "right_shoulder_pitch_joint": 200.0,
+    "right_shoulder_roll_joint": 200.0,
+    "right_shoulder_yaw_joint": 150.0,
+    "right_elbow_joint": 200.0,
+    "right_wrist_roll_joint": 150.0,
+}
+RIGHT_ARM_KD = {
+    "right_shoulder_pitch_joint": 20.0,
+    "right_shoulder_roll_joint": 20.0,
+    "right_shoulder_yaw_joint": 15.0,
+    "right_elbow_joint": 20.0,
+    "right_wrist_roll_joint": 15.0,
+}
+
+STABILIZED_KP = {
+    "left_hip_pitch_joint": 200.0,
+    "left_hip_roll_joint": 200.0,
+    "left_hip_yaw_joint": 200.0,
+    "left_knee_joint": 250.0,
+    "left_ankle_pitch_joint": 100.0,
+    "left_ankle_roll_joint": 100.0,
+    "right_hip_pitch_joint": 200.0,
+    "right_hip_roll_joint": 200.0,
+    "right_hip_yaw_joint": 200.0,
+    "right_knee_joint": 250.0,
+    "right_ankle_pitch_joint": 100.0,
+    "right_ankle_roll_joint": 100.0,
+    "waist_yaw_joint": 200.0,
+    "left_shoulder_pitch_joint": 150.0,
+    "left_shoulder_roll_joint": 150.0,
+    "left_shoulder_yaw_joint": 100.0,
+    "left_elbow_joint": 150.0,
+    "left_wrist_roll_joint": 100.0,
+}
+STABILIZED_KD = {
+    "left_hip_pitch_joint": 20.0,
+    "left_hip_roll_joint": 20.0,
+    "left_hip_yaw_joint": 20.0,
+    "left_knee_joint": 25.0,
+    "left_ankle_pitch_joint": 10.0,
+    "left_ankle_roll_joint": 10.0,
+    "right_hip_pitch_joint": 20.0,
+    "right_hip_roll_joint": 20.0,
+    "right_hip_yaw_joint": 20.0,
+    "right_knee_joint": 25.0,
+    "right_ankle_pitch_joint": 10.0,
+    "right_ankle_roll_joint": 10.0,
+    "waist_yaw_joint": 20.0,
+    "left_shoulder_pitch_joint": 15.0,
+    "left_shoulder_roll_joint": 15.0,
+    "left_shoulder_yaw_joint": 10.0,
+    "left_elbow_joint": 15.0,
+    "left_wrist_roll_joint": 10.0,
+}
+
+DEFAULT_CALIBRATION_OFFSETS = {name: 0.0 for name in RIGHT_ARM_JOINTS}
+
+
+def ensure_pose_landmarker_model(model_path=MEDIAPIPE_MODEL_PATH):
+    """Return absolute path to the MediaPipe pose landmarker model, downloading if missing."""
+    abs_path = os.path.abspath(model_path)
+    if not os.path.exists(abs_path):
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        print(f"Downloading MediaPipe model to: {abs_path}")
+        urllib.request.urlretrieve(MEDIAPIPE_MODEL_URL, abs_path)
+        print("MediaPipe model downloaded.")
+    return abs_path
+
+
+# ===================== MUJOCO ROBOT CONTROLLER =====================
+class G1RobotController:
+    """Loads the fixed-base G1 MJCF model and provides PD control + standing stabilization."""
+
+    def __init__(self, model_path=MODEL_PATH, dof_damping=10.0):
+        self.model_path = os.path.abspath(model_path)
+        self.model = mujoco.MjModel.from_xml_path(self.model_path)
+        self.data = mujoco.MjData(self.model)
+
+        self.joint_ids = {}
+        self.actuator_ids = {}
+        self.joint_ranges = {}
+        self.qpos_indices = {}
+        self.qvel_indices = {}
+        self.actuator_force_limits = {}
+
+        all_joints = list(SAFE_STANDING_POSE.keys()) + list(RIGHT_ARM_JOINTS)
+        for name in all_joints:
+            jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+            aid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+            if jid < 0:
+                raise ValueError(f"Joint not found in MJCF model: {name}")
+            if aid < 0:
+                raise ValueError(f"Actuator not found in MJCF model: {name}")
+
+            self.joint_ids[name] = jid
+            self.actuator_ids[name] = aid
+            self.joint_ranges[name] = self.model.jnt_range[jid].copy()
+            self.qpos_indices[name] = int(self.model.jnt_qposadr[jid])
+            self.qvel_indices[name] = int(self.model.jnt_dofadr[jid])
+
+            # In g1_23dof.xml, torque limits are defined via actuatorfrcrange on each <joint>.
+            if self.model.jnt_actfrclimited[jid]:
+                self.actuator_force_limits[name] = self.model.jnt_actfrcrange[jid].copy()
+            elif self.model.actuator_forcelimited[aid]:
+                self.actuator_force_limits[name] = self.model.actuator_forcerange[aid].copy()
+            else:
+                self.actuator_force_limits[name] = np.array([-np.inf, np.inf], dtype=float)
+
+            # Keep MJCF jnt_stiffness (0.0) untouched so no artificial spring fights the motors.
+            self.model.dof_damping[self.qvel_indices[name]] = float(dof_damping)
+
+        # Clamped standing targets so non-tracked joints are always commanded inside valid ranges.
+        self.standing_targets = {
+            name: self.clamp_to_range(val, name) for name, val in SAFE_STANDING_POSE.items()
+        }
+
+    def clamp_to_range(self, value, joint_name):
+        low, high = self.joint_ranges[joint_name]
+        return float(np.clip(value, low, high))
+
+    def clamp_torque(self, torque, joint_name):
+        low, high = self.actuator_force_limits[joint_name]
+        return float(np.clip(torque, low, high))
+
+    def reset_to_standing_pose(self, right_arm_pose=None):
+        """Initialize the fixed-base robot in a safe standing pose."""
+        mujoco.mj_resetData(self.model, self.data)
+        for name, target in self.standing_targets.items():
+            self.data.qpos[self.qpos_indices[name]] = target
+
+        arm_init = right_arm_pose if right_arm_pose is not None else {n: 0.0 for n in RIGHT_ARM_JOINTS}
+        for name in RIGHT_ARM_JOINTS:
+            val = arm_init.get(name, 0.0)
+            self.data.qpos[self.qpos_indices[name]] = self.clamp_to_range(val, name)
+
+        self.data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+
+    def _apply_pd(self, name, target_pos, kp, kd):
+        aid = self.actuator_ids[name]
+        qpos_idx = self.qpos_indices[name]
+        qvel_idx = self.qvel_indices[name]
+
+        clamped_target = self.clamp_to_range(target_pos, name)
+        current_pos = float(self.data.qpos[qpos_idx])
+        current_vel = float(self.data.qvel[qvel_idx])
+
+        torque = kp * (clamped_target - current_pos) - kd * current_vel
+        self.data.ctrl[aid] = self.clamp_torque(torque, name)
+
+    def apply_controls(self, right_arm_targets):
+        """Apply independent PD control to right arm and standing-hold PD control to all other joints."""
+        for name, target in self.standing_targets.items():
+            self._apply_pd(name, target, STABILIZED_KP[name], STABILIZED_KD[name])
+
+        for name in RIGHT_ARM_JOINTS:
+            target = right_arm_targets.get(name, 0.0)
+            self._apply_pd(name, target, RIGHT_ARM_KP[name], RIGHT_ARM_KD[name])
+
+    def step(self, right_arm_targets):
+        """Apply controls and advance MuJoCo physics by one step."""
+        self.apply_controls(right_arm_targets)
+        mujoco.mj_step(self.model, self.data)
+
+
+# ===================== 3D POSE TO JOINT MAPPING =====================
+def get_landmark_3d(landmarks, idx):
+    """Extract 3D landmark position [x, y, z]."""
+    lm = landmarks[idx]
+    return np.array([float(lm.x), float(lm.y), float(lm.z)], dtype=float)
+
+
+def are_arm_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
+    """Return True if shoulder, elbow, wrist exist, are finite, and have non-zero segments."""
+    if landmarks is None or len(landmarks) <= RIGHT_WRIST:
+        return False
+    pts = []
+    for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+        lm = landmarks[idx]
+        if lm.x is None or lm.y is None or lm.z is None:
+            return False
+        pt = np.array([lm.x, lm.y, lm.z], dtype=float)
+        if not np.all(np.isfinite(pt)):
+            return False
+        pts.append(pt)
+    se = pts[1] - pts[0]
+    ew = pts[2] - pts[1]
+    return float(np.linalg.norm(se)) >= min_norm and float(np.linalg.norm(ew)) >= min_norm
+
+
+def check_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.5):
+    """Validate visibility and geometry of right-arm landmarks.
+
+    Image landmarks provide reliable visibility scores; world landmarks provide
+    3D metric coordinates when available.
+    """
+    if image_landmarks is None or len(image_landmarks) <= RIGHT_WRIST:
+        return False
+
+    for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+        lm = image_landmarks[idx]
+        vis = getattr(lm, "visibility", None)
+        if vis is None or not np.isfinite(vis) or vis <= min_visibility:
+            return False
+        if lm.x is None or lm.y is None or not (np.isfinite(lm.x) and np.isfinite(lm.y)):
+            return False
+
+    if world_landmarks is not None:
+        if not are_arm_vectors_valid(world_landmarks):
+            return False
+        for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+            wlm = world_landmarks[idx]
+            wvis = getattr(wlm, "visibility", None)
+            if wvis is not None and (not np.isfinite(wvis) or wvis <= min_visibility):
+                return False
+    else:
+        if not are_arm_vectors_valid(image_landmarks):
+            return False
+
+    return True
+
+
+def mp_to_robot_vector(v_mp):
+    """Transform a 3D vector from mirrored MediaPipe coordinates to G1 world coordinates.
+
+    Mirrored MediaPipe frame (user facing webcam):
+      +x_mp: right in mirrored image (user's right side)
+      +y_mp: down
+      +z_mp: away from camera (so -z_mp is toward camera = forward from user)
+
+    G1 MuJoCo robot frame:
+      +X_robot: forward
+      +Y_robot: left (so -Y_robot is robot's right side)
+      +Z_robot: up
+    """
+    return np.array([-v_mp[2], -v_mp[0], -v_mp[1]], dtype=float)
+
+
+def calculate_angle(a, b, c):
+    """Calculate interior angle (radians, [0, pi]) at vertex b between segments ba and bc."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    c = np.asarray(c, dtype=float)
+    ba = a - b
+    bc = c - b
+    norm_ba = float(np.linalg.norm(ba))
+    norm_bc = float(np.linalg.norm(bc))
+    if norm_ba < MIN_VECTOR_NORM or norm_bc < MIN_VECTOR_NORM:
+        return np.pi
+    cosine_angle = float(np.dot(ba, bc) / (norm_ba * norm_bc))
+    return float(np.arccos(np.clip(cosine_angle, -1.0, 1.0)))
+
+
+def compute_raw_arm_angles(landmarks, prev_pitch=None):
+    """Compute uncalibrated G1 right-arm joint angles from 3D MediaPipe landmarks.
+
+    Kinematics match assets/g1_23dof.xml:
+      - right_shoulder_pitch_joint (axis +Y): 0 = arm down (-Z), negative = raise forward (+X).
+      - right_shoulder_roll_joint  (axis +X): 0 = arm down (-Z), negative = raise sideways right (-Y).
+      - right_shoulder_yaw_joint   (axis +Z): fixed to 0.0 in Part 1 (unobservable from 3 landmarks).
+      - right_elbow_joint          (axis +Y): +1.386 = straight arm, 0.0 = ~100 deg bent, negative = flexed.
+      - right_wrist_roll_joint     (axis +X): fixed to 0.0 in Part 1 (unobservable from 3 landmarks).
+    """
+    if not are_arm_vectors_valid(landmarks):
+        return dict(DEFAULT_RIGHT_ARM_HANGING)
+
+    shoulder = get_landmark_3d(landmarks, RIGHT_SHOULDER)
+    elbow = get_landmark_3d(landmarks, RIGHT_ELBOW)
+    wrist = get_landmark_3d(landmarks, RIGHT_WRIST)
+
+    se_robot = mp_to_robot_vector(elbow - shoulder)
+    se_norm_len = float(np.linalg.norm(se_robot))
+    if se_norm_len < MIN_VECTOR_NORM:
+        return dict(DEFAULT_RIGHT_ARM_HANGING)
+
+    u = se_robot / se_norm_len
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    r_xz = float(np.hypot(ux, uz))
+
+    # Shoulder roll: angle away from sagittal (X-Z) plane toward -Y (negative = abduction).
+    shoulder_roll = float(np.arctan2(uy, r_xz))
+
+    # When raising the arm sideways above shoulder height (uz > 0, uy < 0, |ux| < |uy|),
+    # smoothly continue roll past -pi/2 so pitch does not jump by +/-180 deg.
+    if uz > 0.0 and uy < 0.0 and abs(ux) < abs(uy):
+        w_lat = float(np.clip(1.0 - abs(ux) / (abs(uy) + 1e-6), 0.0, 1.0))
+        roll_lat = float(np.arctan2(uy, -uz))
+        shoulder_roll = w_lat * roll_lat + (1.0 - w_lat) * shoulder_roll
+
+    # Shoulder pitch: angle from hanging straight down (-Z) toward forward (+X).
+    # Negative pitch raises the arm forward, matching right-hand rule around +Y.
+    if r_xz < MIN_VECTOR_NORM:
+        shoulder_pitch = 0.0
+    else:
+        if shoulder_roll < -np.pi / 2.0:
+            raw_pitch = float(np.arctan2(ux, uz))
+        elif uz > 0.85 and abs(ux) < 0.05:
+            # Guard against +/-pi flip from -0.0/+0.0 when arm points nearly straight overhead.
+            raw_pitch = -np.pi
+        else:
+            raw_pitch = float(np.arctan2(-ux, -uz))
+
+        if prev_pitch is not None:
+            candidates = (raw_pitch, raw_pitch - 2.0 * np.pi, raw_pitch + 2.0 * np.pi)
+            raw_pitch = min(candidates, key=lambda c: abs(c - prev_pitch))
+
+        # Attenuate pitch near sideways gimbal axis (r_xz -> 0) so landmark noise cannot spin pitch.
+        singularity_weight = float(np.clip((r_xz - 0.15) / 0.35, 0.0, 1.0))
+        shoulder_pitch = raw_pitch * singularity_weight
+
+    # Elbow interior angle: pi (180 deg) when straight -> +1.386 rad on G1; pi/2 (90 deg) -> -0.185 rad.
+    elbow_interior = calculate_angle(shoulder, elbow, wrist)
+    elbow_joint = float(elbow_interior - ELBOW_STRAIGHT_OFFSET)
+
+    return {
+        "right_shoulder_pitch_joint": shoulder_pitch,
+        "right_shoulder_roll_joint": shoulder_roll,
+        "right_shoulder_yaw_joint": 0.0,
+        "right_elbow_joint": elbow_joint,
+        "right_wrist_roll_joint": 0.0,
+    }
+
+
+def apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=None):
+    """Subtract calibration offsets, force unobservable joints to 0, and clip to MJCF ranges."""
+    offsets = neutral_offsets if neutral_offsets is not None else DEFAULT_CALIBRATION_OFFSETS
+    targets = {}
+    for name in RIGHT_ARM_JOINTS:
+        if name in ("right_shoulder_yaw_joint", "right_wrist_roll_joint"):
+            targets[name] = 0.0
+            continue
+        calibrated = float(raw_angles[name]) - float(offsets.get(name, 0.0))
+        low, high = joint_ranges[name]
+        targets[name] = float(np.clip(calibrated, low, high))
+    return targets
+
+
+def map_pose_to_joints(landmarks, joint_ranges, neutral_offsets=None, prev_pitch=None):
+    """Map 3D MediaPipe landmarks to calibrated, joint-limit-clamped G1 right-arm targets."""
+    raw_angles = compute_raw_arm_angles(landmarks, prev_pitch=prev_pitch)
+    return apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=neutral_offsets)
+
+
+# ===================== CALIBRATION I/O =====================
+def compute_calibration_offsets(landmarks):
+    """Compute neutral pose offsets from a natural hanging-arm pose.
+
+    Shoulder pitch/roll map natural hanging -> 0.0 rad.
+    Elbow maps natural hanging -> G1_NEUTRAL_RIGHT_ELBOW (~1.25 rad), because 0.0 rad
+    on the G1 elbow is a ~100 deg forward bend rather than a hanging arm.
+    Yaw and wrist roll remain 0.0 in Part 1.
+    """
+    raw = compute_raw_arm_angles(landmarks)
+    return {
+        "right_shoulder_pitch_joint": float(raw["right_shoulder_pitch_joint"]),
+        "right_shoulder_roll_joint": float(raw["right_shoulder_roll_joint"]),
+        "right_shoulder_yaw_joint": 0.0,
+        "right_elbow_joint": float(raw["right_elbow_joint"] - G1_NEUTRAL_RIGHT_ELBOW),
+        "right_wrist_roll_joint": 0.0,
+    }
+
+
+def load_calibration(calibration_file=CALIBRATION_FILE):
+    """Load neutral pose offsets from JSON, safely falling back to zero offsets on error."""
+    offsets = dict(DEFAULT_CALIBRATION_OFFSETS)
+    if not os.path.exists(calibration_file):
+        print(f"[CALIBRATION] No calibration file at {calibration_file}; using zero offsets.")
+        return offsets
+
+    try:
+        with open(calibration_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Calibration JSON root must be an object/dict")
+
+        for name in ("right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_elbow_joint"):
+            if name in data:
+                val = float(data[name])
+                if not np.isfinite(val):
+                    raise ValueError(f"Non-finite value for {name}: {val}")
+                offsets[name] = val
+
+        print(f"[CALIBRATION] Loaded calibration from {calibration_file}")
+        for name in RIGHT_ARM_JOINTS:
+            val = offsets[name]
+            print(f"  {name}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
+        return offsets
+    except Exception as exc:
+        print(f"[CALIBRATION] Invalid calibration file at {calibration_file} ({exc}); using zero offsets.")
+        return dict(DEFAULT_CALIBRATION_OFFSETS)
+
+
+def save_calibration(offsets, calibration_file=CALIBRATION_FILE):
+    """Save neutral pose offsets to JSON, creating parent directories automatically."""
+    clean_offsets = dict(DEFAULT_CALIBRATION_OFFSETS)
+    for name in ("right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_elbow_joint"):
+        val = float(offsets.get(name, 0.0))
+        if not np.isfinite(val):
+            print(f"[CALIBRATION] Failed to save: non-finite offset for {name}")
+            return False
+        clean_offsets[name] = val
+
+    try:
+        abs_file = os.path.abspath(calibration_file)
+        os.makedirs(os.path.dirname(abs_file), exist_ok=True)
+        with open(abs_file, "w", encoding="utf-8") as f:
+            json.dump(clean_offsets, f, indent=2)
+        print(f"[CALIBRATION] Saved calibration to {abs_file}")
+        for name in RIGHT_ARM_JOINTS:
+            val = clean_offsets[name]
+            print(f"  {name}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
+        return True
+    except Exception as exc:
+        print(f"[CALIBRATION] Failed to save calibration to {calibration_file}: {exc}")
+        return False

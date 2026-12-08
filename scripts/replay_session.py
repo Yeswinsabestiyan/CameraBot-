@@ -1,0 +1,171 @@
+"""
+Replay a recorded Part 1 CSV session in MuJoCo (separate from live webcam tracking).
+Reads joint targets from recordings/*.csv and drives the fixed-base G1 model.
+"""
+import argparse
+import csv
+import glob
+import os
+import sys
+import time
+
+import mujoco.viewer
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from g1_common import (  # noqa: E402
+    RECORDINGS_DIR,
+    RIGHT_ARM_JOINTS,
+    G1RobotController,
+)
+
+
+def list_recordings(recordings_dir=RECORDINGS_DIR):
+    """Return sorted list of CSV recording paths (newest last)."""
+    if not os.path.isdir(recordings_dir):
+        return []
+    return sorted(glob.glob(os.path.join(recordings_dir, "*.csv")))
+
+
+def load_recording(csv_path):
+    """Load recorded frames from CSV file."""
+    abs_path = os.path.abspath(csv_path)
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"Recording file not found: {abs_path}")
+
+    frames = []
+    with open(abs_path, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        required_cols = {
+            "timestamp",
+            "target_shoulder_pitch_rad",
+            "target_shoulder_roll_rad",
+            "target_shoulder_yaw_rad",
+            "target_elbow_rad",
+            "target_wrist_roll_rad",
+            "tracking_status",
+        }
+        if not reader.fieldnames or not required_cols.issubset(set(reader.fieldnames)):
+            raise ValueError(f"CSV missing required columns: {sorted(required_cols)}")
+
+        for row in reader:
+            frames.append({
+                "timestamp": float(row["timestamp"]),
+                "targets": {
+                    "right_shoulder_pitch_joint": float(row["target_shoulder_pitch_rad"]),
+                    "right_shoulder_roll_joint": float(row["target_shoulder_roll_rad"]),
+                    "right_shoulder_yaw_joint": float(row["target_shoulder_yaw_rad"]),
+                    "right_elbow_joint": float(row["target_elbow_rad"]),
+                    "right_wrist_roll_joint": float(row["target_wrist_roll_rad"]),
+                },
+                "tracking_status": row["tracking_status"],
+            })
+
+    if not frames:
+        raise ValueError(f"Recording file contains no data rows: {abs_path}")
+    return frames
+
+
+def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
+    """Replay recorded right-arm targets in MuJoCo."""
+    if speed <= 0:
+        raise ValueError("Playback speed must be positive")
+
+    frames = load_recording(csv_path)
+    controller = G1RobotController()
+    controller.reset_to_standing_pose(right_arm_pose=frames[0]["targets"])
+
+    duration = frames[-1]["timestamp"] - frames[0]["timestamp"]
+    print(f"Replaying {len(frames)} frames ({duration:.2f}s) from: {os.path.abspath(csv_path)} at {speed:.2f}x")
+
+    if headless:
+        t0 = frames[0]["timestamp"]
+        sim_dt = controller.model.opt.timestep
+        idx = 0
+        total_sim_time = max(duration / speed, sim_dt) + max(0.0, settle_sec)
+        n_steps = int(total_sim_time / sim_dt) + 1
+        for step in range(n_steps):
+            target_ts = t0 + step * sim_dt * speed
+            while idx + 1 < len(frames) and frames[idx + 1]["timestamp"] <= target_ts:
+                idx += 1
+            controller.step(frames[idx]["targets"])
+        final_pos = {
+            name: float(controller.data.qpos[controller.qpos_indices[name]])
+            for name in RIGHT_ARM_JOINTS
+        }
+        print("Headless replay complete. Final right arm positions:", final_pos)
+        return final_pos
+
+    running = True
+
+    def key_callback(key):
+        nonlocal running
+        if key == 256:  # ESC
+            running = False
+
+    with mujoco.viewer.launch_passive(controller.model, controller.data, key_callback=key_callback) as viewer:
+        viewer.cam.distance = 2.5
+        viewer.cam.azimuth = 90
+        viewer.cam.elevation = -15
+        viewer.cam.lookat = [0, 0, 1.0]
+        viewer.sync()
+
+        t0 = frames[0]["timestamp"]
+        wall_start = time.perf_counter()
+        idx = 0
+
+        while viewer.is_running() and running:
+            elapsed = (time.perf_counter() - wall_start) * speed
+            target_ts = t0 + elapsed
+            while idx + 1 < len(frames) and frames[idx + 1]["timestamp"] <= target_ts:
+                idx += 1
+
+            controller.step(frames[idx]["targets"])
+            viewer.sync()
+
+            if idx >= len(frames) - 1 and elapsed > duration + 1.0:
+                print("\nReplay finished. Press ESC or close the viewer window to exit.")
+                while viewer.is_running() and running:
+                    controller.step(frames[-1]["targets"])
+                    viewer.sync()
+                    time.sleep(0.01)
+                break
+
+            time.sleep(0.001)
+
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Replay a recorded CameraBot Part 1 CSV session in MuJoCo")
+    parser.add_argument("csv_path", nargs="?", help="Path to CSV recording (defaults to newest in recordings/)")
+    parser.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (default: 1.0)")
+    parser.add_argument("--list", action="store_true", help="List available recordings in recordings/")
+    parser.add_argument("--headless", action="store_true", help="Run replay without opening viewer window")
+    args = parser.parse_args()
+
+    if args.list:
+        files = list_recordings()
+        if not files:
+            print(f"No recordings found in {RECORDINGS_DIR}")
+        else:
+            print(f"Recordings in {RECORDINGS_DIR}:")
+            for f in files:
+                print(f"  {f}")
+        return
+
+    csv_path = args.csv_path
+    if csv_path is None:
+        files = list_recordings()
+        if not files:
+            print(f"No recordings found in {RECORDINGS_DIR}. Record one first using pose_to_mujoco.py ('R' key or --record).")
+            sys.exit(1)
+        csv_path = files[-1]
+
+    replay(csv_path, speed=args.speed, headless=args.headless)
+
+
+if __name__ == "__main__":
+    main()

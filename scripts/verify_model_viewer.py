@@ -1,13 +1,20 @@
-import mujoco
 import os
+import sys
 
-model_path = os.path.join(os.path.dirname(__file__), "..", "assets", "g1_23dof.xml")
-model_path = os.path.abspath(model_path)
+import mujoco
+import numpy as np
 
-print(f"Loading model from: {model_path}")
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
 
-model = mujoco.MjModel.from_xml_path(model_path)
-data = mujoco.MjData(model)
+from g1_common import G1RobotController, RIGHT_ARM_JOINTS, SAFE_STANDING_POSE  # noqa: E402
+
+controller = G1RobotController()
+model = controller.model
+data = controller.data
+
+print(f"Loading model from: {controller.model_path}")
 
 # Verify all mesh files referenced exist
 print("\n=== MESH VERIFICATION ===")
@@ -20,79 +27,57 @@ for i in range(model.nmesh):
 
 print(f"\nTotal meshes in model: {len(mesh_names)}")
 
+# Verify fixed-base pelvis
+pelvis_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+floating_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "floating_base_joint")
+print(f"\n=== FIXED-BASE VERIFICATION ===")
+print(f"  floating_base_joint present: {floating_jid >= 0}")
+print(f"  nq={model.nq}, nv={model.nv}, njnt={model.njnt}, nu={model.nu}")
+
 # Verify right arm joint-actuator mapping
 print("\n=== RIGHT ARM ACTUATOR MAPPING ===")
-right_arm_joints = [
-    "right_shoulder_pitch_joint",
-    "right_shoulder_roll_joint",
-    "right_shoulder_yaw_joint",
-    "right_elbow_joint",
-    "right_wrist_roll_joint"
-]
-
 all_correct = True
-for name in right_arm_joints:
-    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+for name in RIGHT_ARM_JOINTS:
+    aid = controller.actuator_ids[name]
     actuator_joint_id = model.actuator_trnid[aid, 0]
     actuator_joint_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, actuator_joint_id)
 
-    match = "✅" if actuator_joint_name == name else "❌"
+    match = "PASS" if actuator_joint_name == name else "FAIL"
     if actuator_joint_name != name:
         all_correct = False
-    print(f"  {name}: actuator={aid}, actuator->joint={actuator_joint_name} {match}")
+    print(f"  {name}: actuator={aid}, actuator->joint={actuator_joint_name} [{match}]")
 
 # Verify joint limits
 print("\n=== JOINT LIMITS ===")
-for name in right_arm_joints:
-    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    r = model.jnt_range[jid]
-    print(f"  {name}: [{r[0]:.4f}, {r[1]:.4f}] rad ({np.degrees(r[0]):.1f}° to {np.degrees(r[1]):.1f}°)")
+for name in RIGHT_ARM_JOINTS:
+    r = controller.joint_ranges[name]
+    print(f"  {name}: [{r[0]:.4f}, {r[1]:.4f}] rad ({np.degrees(r[0]):.1f} deg to {np.degrees(r[1]):.1f} deg)")
 
 # Verify actuator force limits
 print("\n=== ACTUATOR FORCE LIMITS ===")
-for name in right_arm_joints:
-    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    frc = model.jnt_actfrcrange[jid]
+for name in RIGHT_ARM_JOINTS:
+    frc = controller.actuator_force_limits[name]
     print(f"  {name}: [{frc[0]:.1f}, {frc[1]:.1f}] Nm")
 
-# Test simulation stability
-print("\n=== SIMULATION STABILITY TEST ===")
-# Set neutral pose
-data.qpos[0] = 0.0
-data.qpos[1] = 0.0
-data.qpos[2] = 0.793
-data.qpos[3] = 1.0
-data.qpos[4] = 0.0
-data.qpos[5] = 0.0
-data.qpos[6] = 0.0
-for name in right_arm_joints:
-    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    data.qpos[model.jnt_qposadr[jid]] = 0.0
+# Test simulation stability with active standing control
+print("\n=== SIMULATION STABILITY TEST (1000 STEPS / 2.0s) ===")
+right_arm_targets = {name: 0.0 for name in RIGHT_ARM_JOINTS}
+controller.reset_to_standing_pose(right_arm_pose=right_arm_targets)
+initial_pelvis_pos = data.xpos[pelvis_bid].copy()
 
-mujoco.mj_forward(model, data)
+max_leg_waist_drift = 0.0
+for _ in range(1000):
+    controller.step(right_arm_targets)
+    for name, target in SAFE_STANDING_POSE.items():
+        q = data.qpos[controller.qpos_indices[name]]
+        max_leg_waist_drift = max(max_leg_waist_drift, abs(float(q) - target))
 
-# Run 1000 steps with zero control (gravity only)
-max_drift = 0.0
-for step in range(1000):
-    mujoco.mj_step(model, data)
-    for name in right_arm_joints:
-        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-        qpos_idx = model.jnt_qposadr[jid]
-        drift = abs(data.qpos[qpos_idx])
-        max_drift = max(max_drift, drift)
-
-print(f"Max joint drift after 1000 steps (zero control, gravity): {max_drift:.6f} rad ({np.degrees(max_drift):.4f}°)")
-
-if max_drift < 0.1:
-    print("✅ PASS: Joint drift is minimal")
-else:
-    print("⚠️  WARNING: Significant drift detected (expected without active control)")
+pelvis_shift = float(np.linalg.norm(data.xpos[pelvis_bid] - initial_pelvis_pos))
+print(f"Pelvis position: initial={np.round(initial_pelvis_pos, 4)}, final={np.round(data.xpos[pelvis_bid], 4)}, shift={pelvis_shift:.6f} m")
+print(f"Max non-tracked joint deviation from standing pose: {max_leg_waist_drift:.4f} rad ({np.degrees(max_leg_waist_drift):.2f} deg)")
 
 print("\n=== VERIFICATION SUMMARY ===")
-print(f"Model loads: ✅ PASS")
-print(f"All 174 meshes present: ✅ PASS")
-print(f"Right arm actuator mapping: {'✅ PASS' if all_correct else '❌ FAIL'}")
-print(f"Joint limits defined: ✅ PASS")
-print(f"Actuator force limits: ✅ PASS")
-print(f"Simulation runs: ✅ PASS")
+print(f"Model loads ({len(mesh_names)} meshes): PASS")
+print(f"Fixed-base pelvis (no floating_base_joint): {'PASS' if floating_jid < 0 and pelvis_shift < 1e-6 else 'FAIL'}")
+print(f"Right arm actuator mapping: {'PASS' if all_correct else 'FAIL'}")
+print(f"Standing pose stability: {'PASS' if max_leg_waist_drift < 0.1 else 'FAIL'}")

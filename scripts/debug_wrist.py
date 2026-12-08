@@ -37,14 +37,8 @@ if parent_bid >= 0:
     print(f"  iquat: {model.body_iquat[parent_bid]}")
     print(f"  inertia: {model.body_inertia[parent_bid]}")
 
-# Set initial pose
-data.qpos[0] = 0.0
-data.qpos[1] = 0.0
-data.qpos[2] = 0.793
-data.qpos[3] = 1.0
-data.qpos[4] = 0.0
-data.qpos[5] = 0.0
-data.qpos[6] = 0.0
+# Set initial pose (fixed-base model: no floating_base_joint qpos[0..6])
+mujoco.mj_resetData(model, data)
 data.qpos[qpos_idx] = 0.0
 mujoco.mj_forward(model, data)
 

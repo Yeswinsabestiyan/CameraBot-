@@ -1,478 +1,524 @@
 """
-Step 4-7: Webcam pose tracking -> MuJoCo G1 right arm control
-- OpenCV + MediaPipe Pose for human pose detection
-- Calculate robot joint angles from human pose
-- Send commands to MuJoCo at ~30Hz with smoothing
-- Step 7: Neutral pose calibration - map arm-at-side to comfortable joint positions
+Live webcam pose tracking -> MuJoCo Unitree G1 right-arm control (Part 1).
+- Fixed-base standing G1 with active stabilization on legs, waist, and left arm
+- Uses MediaPipe pose_world_landmarks for 3D joint mapping, pose_landmarks for display
+- Neutral pose calibration saved to config/neutral_pose.json
+- FPS overlay, TRACKING LOST freeze + smooth resume, and CSV session recording
 """
+import argparse
+import csv
+import os
+import queue
+import sys
+import threading
+import time
+from datetime import datetime
+
 import cv2
 import mediapipe as mp
-import numpy as np
-import time
-import os
-import json
-import urllib.request
-import threading
-import queue
-
 import mujoco
 import mujoco.viewer
-
-# MediaPipe 1.x Tasks API
+import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
-from mediapipe.tasks.python.vision import drawing_utils
-from mediapipe.tasks.python.vision import PoseLandmarksConnections
+from mediapipe.tasks.python.vision import PoseLandmarksConnections, drawing_utils
 
-# ===================== MEDIAPIPE POSE SETUP =====================
-RIGHT_SHOULDER = 11
-RIGHT_ELBOW = 13
-RIGHT_WRIST = 15
-LEFT_SHOULDER = 12
-LEFT_ELBOW = 14
-LEFT_WRIST = 16
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
 
-# ===================== CALIBRATION SETUP =====================
-CALIBRATION_FILE = os.path.join(os.path.dirname(__file__), "..", "config", "neutral_pose.json")
-CALIBRATION_FILE = os.path.abspath(CALIBRATION_FILE)
+from g1_common import (  # noqa: E402
+    DEFAULT_RIGHT_ARM_HANGING,
+    RECORDINGS_DIR,
+    RIGHT_ARM_JOINTS,
+    RIGHT_ELBOW,
+    RIGHT_SHOULDER,
+    RIGHT_WRIST,
+    G1RobotController,
+    apply_calibration_and_limits,
+    check_landmark_visibility,
+    compute_calibration_offsets,
+    compute_raw_arm_angles,
+    ensure_pose_landmarker_model,
+    get_landmark_3d,
+    load_calibration,
+    save_calibration,
+)
 
-# Calibration state
-neutral_offsets = {
-    "right_shoulder_pitch_joint": 0.0,
-    "right_shoulder_roll_joint": 0.0,
-    "right_shoulder_yaw_joint": 0.0,
-    "right_elbow_joint": 0.0,
-    "right_wrist_roll_joint": 0.0,
-}
-calibration_mode = False
-calibration_landmarks = None
+CALIBRATION_TIMEOUT_SEC = 5.0
+BASE_SMOOTHING_ALPHA = 0.30
+RESUME_RAMP_FRAMES = 25
 
-
-def load_calibration():
-    """Load neutral pose offsets from config file."""
-    global neutral_offsets
-    if os.path.exists(CALIBRATION_FILE):
-        try:
-            with open(CALIBRATION_FILE, 'r') as f:
-                data = json.load(f)
-                for name in neutral_offsets:
-                    if name in data:
-                        neutral_offsets[name] = float(data[name])
-            print(f"Loaded calibration from {CALIBRATION_FILE}")
-            for name, val in neutral_offsets.items():
-                print(f"  {name}: {val:.3f} rad ({np.degrees(val):.1f}°)")
-        except Exception as e:
-            print(f"Failed to load calibration: {e}")
-    else:
-        print(f"No calibration file found at {CALIBRATION_FILE}, using zero offsets")
-
-
-def save_calibration():
-    """Save neutral pose offsets to config file."""
-    try:
-        with open(CALIBRATION_FILE, 'w') as f:
-            json.dump(neutral_offsets, f, indent=2)
-        print(f"Saved calibration to {CALIBRATION_FILE}")
-        for name, val in neutral_offsets.items():
-            print(f"  {name}: {val:.3f} rad ({np.degrees(val):.1f}°)")
-    except Exception as e:
-        print(f"Failed to save calibration: {e}")
-
-
-def check_landmark_visibility(landmarks):
-    """Check if right arm landmarks have sufficient visibility."""
-    return (landmarks[RIGHT_SHOULDER].visibility > 0.5 and
-            landmarks[RIGHT_ELBOW].visibility > 0.5 and
-            landmarks[RIGHT_WRIST].visibility > 0.5)
-
-def calculate_angle(a, b, c):
-    """Calculate angle between three points (b is the vertex)."""
-    a = np.array(a)
-    b = np.array(b)
-    c = np.array(c)
-    ba = a - b
-    bc = c - b
-    cosine_angle = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc))
-    cosine_angle = np.clip(cosine_angle, -1.0, 1.0)
-    return np.arccos(cosine_angle)
-
-def get_landmark_3d(landmarks, idx):
-    lm = landmarks[idx]
-    return np.array([lm.x, lm.y, lm.z])
-
-def download_model():
-    model_path = 'pose_landmarker_lite.task'
-    if not os.path.exists(model_path):
-        print(f"Downloading MediaPipe model: {model_path}")
-        url = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
-        urllib.request.urlretrieve(url, model_path)
-        print("Model downloaded.")
-    return model_path
-
-# ===================== MUJOCO SETUP =====================
-model_path = os.path.join(os.path.dirname(__file__), "..", "assets", "g1_23dof.xml")
-model_path = os.path.abspath(model_path)
-
-model = mujoco.MjModel.from_xml_path(model_path)
-data = mujoco.MjData(model)
-
-# Right arm joint names (matching G1 23-DOF model)
-right_arm_joints = [
-    "right_shoulder_pitch_joint",
-    "right_shoulder_roll_joint",
-    "right_shoulder_yaw_joint",
-    "right_elbow_joint",
-    "right_wrist_roll_joint"
+CSV_HEADER = [
+    "timestamp",
+    "shoulder_x",
+    "shoulder_y",
+    "shoulder_z",
+    "elbow_x",
+    "elbow_y",
+    "elbow_z",
+    "wrist_x",
+    "wrist_y",
+    "wrist_z",
+    "raw_shoulder_pitch_rad",
+    "raw_shoulder_roll_rad",
+    "raw_elbow_rad",
+    "target_shoulder_pitch_rad",
+    "target_shoulder_roll_rad",
+    "target_shoulder_yaw_rad",
+    "target_elbow_rad",
+    "target_wrist_roll_rad",
+    "tracking_status",
 ]
 
-joint_ids = {}
-actuator_ids = {}
-joint_ranges = {}
-qpos_indices = {}
-qvel_indices = {}
-actuator_force_limits = {}
 
-print("\n=== MUJOCO RIGHT ARM JOINTS ===")
-for name in right_arm_joints:
-    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
-    joint_ids[name] = jid
-    actuator_ids[name] = aid
-    joint_ranges[name] = model.jnt_range[jid].copy()
-    qpos_indices[name] = model.jnt_qposadr[jid]
-    qvel_indices[name] = model.jnt_dofadr[jid]
-    actuator_force_limits[name] = model.jnt_actfrcrange[jid].copy()
+class SessionRecorder:
+    """Lightweight CSV session recorder storing landmarks, raw angles, targets, and status."""
 
-    # High stiffness/damping for joint limit enforcement
-    model.jnt_stiffness[jid] = 1000.0
-    dof_idx = model.jnt_dofadr[jid]
-    model.dof_damping[dof_idx] = 10.0
+    def __init__(self, recordings_dir=RECORDINGS_DIR):
+        self.recordings_dir = os.path.abspath(recordings_dir)
+        self.file_handle = None
+        self.writer = None
+        self.file_path = None
+        self.start_time = 0.0
+        self.row_count = 0
 
-    print(f"  {name}: actuator={aid}, range={joint_ranges[name]}, force_limit={actuator_force_limits[name]}")
+    @property
+    def is_recording(self):
+        return self.writer is not None
 
-# PD controller gains
-KP = {
-    "right_shoulder_pitch_joint": 200.0,
-    "right_shoulder_roll_joint": 200.0,
-    "right_shoulder_yaw_joint": 150.0,
-    "right_elbow_joint": 200.0,
-    "right_wrist_roll_joint": 150.0,
-}
-KD = {
-    "right_shoulder_pitch_joint": 20.0,
-    "right_shoulder_roll_joint": 20.0,
-    "right_shoulder_yaw_joint": 15.0,
-    "right_elbow_joint": 20.0,
-    "right_wrist_roll_joint": 15.0,
-}
+    def start(self):
+        if self.is_recording:
+            return self.file_path
+        os.makedirs(self.recordings_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.file_path = os.path.join(self.recordings_dir, f"session_{stamp}.csv")
+        self.file_handle = open(self.file_path, "w", newline="", encoding="utf-8")
+        self.writer = csv.writer(self.file_handle)
+        self.writer.writerow(CSV_HEADER)
+        self.start_time = time.perf_counter()
+        self.row_count = 0
+        print(f"\n[REC] Recording started: {self.file_path}")
+        return self.file_path
 
-# Initial pose - standing upright
-data.qpos[0] = 0.0   # x
-data.qpos[1] = 0.0   # y
-data.qpos[2] = 0.793 # z (pelvis height)
-data.qpos[3] = 1.0   # quat_w
-data.qpos[4] = 0.0   # quat_x
-data.qpos[5] = 0.0   # quat_y
-data.qpos[6] = 0.0   # quat_z
-for name in right_arm_joints:
-    data.qpos[qpos_indices[name]] = 0.0
+    def log_frame(self, world_landmarks, raw_angles, targets, tracking_valid):
+        if not self.is_recording:
+            return
+        ts = time.perf_counter() - self.start_time
+        if tracking_valid and world_landmarks is not None and raw_angles is not None:
+            s = get_landmark_3d(world_landmarks, RIGHT_SHOULDER)
+            e = get_landmark_3d(world_landmarks, RIGHT_ELBOW)
+            w = get_landmark_3d(world_landmarks, RIGHT_WRIST)
+            lm_vals = [
+                f"{s[0]:.6f}", f"{s[1]:.6f}", f"{s[2]:.6f}",
+                f"{e[0]:.6f}", f"{e[1]:.6f}", f"{e[2]:.6f}",
+                f"{w[0]:.6f}", f"{w[1]:.6f}", f"{w[2]:.6f}",
+                f"{raw_angles['right_shoulder_pitch_joint']:.6f}",
+                f"{raw_angles['right_shoulder_roll_joint']:.6f}",
+                f"{raw_angles['right_elbow_joint']:.6f}",
+            ]
+            status = "TRACKING"
+        else:
+            lm_vals = ["nan"] * 12
+            status = "TRACKING_LOST"
 
-mujoco.mj_forward(model, data)
+        row = [
+            f"{ts:.6f}",
+            *lm_vals,
+            f"{targets['right_shoulder_pitch_joint']:.6f}",
+            f"{targets['right_shoulder_roll_joint']:.6f}",
+            f"{targets['right_shoulder_yaw_joint']:.6f}",
+            f"{targets['right_elbow_joint']:.6f}",
+            f"{targets['right_wrist_roll_joint']:.6f}",
+            status,
+        ]
+        self.writer.writerow(row)
+        self.row_count += 1
 
-# ===================== POSE TO JOINT MAPPING =====================
-# MediaPipe coordinates: x=right, y=down, z=forward (from camera)
-# MuJoCo coordinates: x=forward, y=left, z=up (world frame)
-#
-# Right arm joints:
-# - shoulder_pitch: rotation around Y (left/right) - forward/back
-# - shoulder_roll:  rotation around X (forward/back) - up/down
-# - shoulder_yaw:   rotation around Z (up/down) - twist in/out
-# - elbow:          rotation around Y - bend/extend
-# - wrist_roll:     rotation around X - roll
+    def stop(self):
+        if not self.is_recording:
+            return None
+        path = self.file_path
+        rows = self.row_count
+        self.file_handle.close()
+        self.file_handle = None
+        self.writer = None
+        print(f"\n[REC] Recording stopped ({rows} rows): {path}")
+        return path
 
-def map_pose_to_joints(landmarks):
-    """Convert MediaPipe right arm landmarks to G1 joint angles."""
-    # Get 3D landmarks (normalized coordinates)
-    shoulder = get_landmark_3d(landmarks, RIGHT_SHOULDER)
-    elbow = get_landmark_3d(landmarks, RIGHT_ELBOW)
-    wrist = get_landmark_3d(landmarks, RIGHT_WRIST)
 
-    # MediaPipe: x=right, y=down, z=forward (from camera)
-    # Convert to robot frame: x=forward, y=left, z=up
-    # shoulder_to_elbow in MediaPipe coords
-    se_mp = elbow - shoulder
-    ew_mp = wrist - elbow
+def main(record_on_start=False):
+    controller = G1RobotController()
+    smoothed_targets = dict(DEFAULT_RIGHT_ARM_HANGING)
+    controller.reset_to_standing_pose(right_arm_pose=smoothed_targets)
 
-    # Convert to robot frame (approximate)
-    # MediaPipe x (right) -> robot -y (left)
-    # MediaPipe y (down) -> robot -z (up)
-    # MediaPipe z (forward) -> robot x (forward)
-    se_robot = np.array([se_mp[2], -se_mp[0], -se_mp[1]])
-    ew_robot = np.array([ew_mp[2], -ew_mp[0], -ew_mp[1]])
+    neutral_offsets = load_calibration()
+    recorder = SessionRecorder()
+    if record_on_start:
+        recorder.start()
 
-    # Normalize
-    se_norm = se_robot / (np.linalg.norm(se_robot) + 1e-6)
-    ew_norm = ew_robot / (np.linalg.norm(ew_robot) + 1e-6)
+    pose_queue = queue.Queue(maxsize=2)
+    running = True
+    calibration_requested = False
+    calibration_deadline = 0.0
 
-    # Shoulder pitch: angle from vertical (z-axis) in x-z plane
-    # Positive = arm forward
-    shoulder_pitch = np.arctan2(se_norm[0], se_norm[2])
-
-    # Shoulder roll: angle from vertical in y-z plane
-    # Positive = arm up (abduction)
-    shoulder_roll = np.arctan2(-se_norm[1], se_norm[2])
-
-    # Shoulder yaw: rotation around arm axis (approximate from elbow position)
-    # Positive = twist out (external rotation)
-    shoulder_yaw = np.arctan2(se_norm[1], se_norm[0])
-
-    # Elbow angle: angle between upper arm and forearm
-    elbow_angle = calculate_angle(shoulder, elbow, wrist)
-    # Elbow joint in G1: 0 = straight, positive = bent
-    # MediaPipe gives 0-180, we want 0 to ~2.6 rad (150 deg)
-    elbow_joint = np.pi - elbow_angle  # 0 when straight, positive when bent
-
-    # Wrist roll: not directly available from 3 landmarks, use elbow-wrist vector roll
-    # Approximate: project forearm to horizontal plane
-    wrist_roll = np.arctan2(ew_norm[1], ew_norm[0])
-
-    # Raw joint angles before calibration offset
-    raw_targets = {
-        "right_shoulder_pitch_joint": shoulder_pitch,
-        "right_shoulder_roll_joint": shoulder_roll,
-        "right_shoulder_yaw_joint": shoulder_yaw,
-        "right_elbow_joint": elbow_joint,
-        "right_wrist_roll_joint": wrist_roll,
+    # Shared status for webcam HUD overlay
+    hud_state = {
+        "tracking_valid": False,
+        "calibrating": False,
+        "recording": recorder.is_recording,
+        "pitch_deg": 0.0,
+        "roll_deg": 0.0,
+        "elbow_deg": np.degrees(smoothed_targets["right_elbow_joint"]),
     }
+    hud_lock = threading.Lock()
 
-    # Apply calibration offset (neutral pose subtraction)
-    joint_targets = {}
-    for name in right_arm_joints:
-        calibrated_angle = raw_targets[name] - neutral_offsets[name]
-        # Apply joint limits
-        joint_targets[name] = np.clip(calibrated_angle,
-            joint_ranges[name][0], joint_ranges[name][1])
+    def start_calibration():
+        nonlocal calibration_requested, calibration_deadline
+        calibration_requested = True
+        calibration_deadline = time.perf_counter() + CALIBRATION_TIMEOUT_SEC
+        with hud_lock:
+            hud_state["calibrating"] = True
+        print("\n[CALIBRATION] Hold your right arm naturally at your side. Waiting for a valid visible pose...")
 
-    return joint_targets
+    def toggle_recording():
+        if recorder.is_recording:
+            recorder.stop()
+        else:
+            recorder.start()
+        with hud_lock:
+            hud_state["recording"] = recorder.is_recording
 
-def clamp_torque(torque, joint_name):
-    low, high = actuator_force_limits[joint_name]
-    return np.clip(torque, low, high)
+    def vision_thread():
+        nonlocal running
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            print("Error: Could not open webcam")
+            running = False
+            return
 
-# ===================== THREADED VISION PIPELINE =====================
-pose_queue = queue.Queue(maxsize=2)
-running = True
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, 30)
 
-def vision_thread():
-    """Run MediaPipe pose detection in separate thread."""
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("Error: Could not open webcam")
-        return
+        mp_model_path = ensure_pose_landmarker_model()
+        base_options = mp_python.BaseOptions(model_asset_path=mp_model_path)
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+            output_segmentation_masks=False,
+        )
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    cap.set(cv2.CAP_PROP_FPS, 30)
+        detector = vision.PoseLandmarker.create_from_options(options)
+        start_t = time.perf_counter()
+        prev_t = start_t
+        last_ts_ms = -1
+        fps = 0.0
 
-    model_path = download_model()
-    base_options = mp_python.BaseOptions(model_asset_path=model_path)
-    options = vision.PoseLandmarkerOptions(
-        base_options=base_options,
-        running_mode=vision.RunningMode.VIDEO,
-        num_poses=1,
-        min_pose_detection_confidence=0.5,
-        min_pose_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
-        output_segmentation_masks=False
-    )
+        while running:
+            ret, frame = cap.read()
+            if not ret:
+                time.sleep(0.01)
+                continue
 
-    detector = vision.PoseLandmarker.create_from_options(options)
-    frame_timestamp_ms = 0
+            frame = cv2.flip(frame, 1)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
-    while running:
-        ret, frame = cap.read()
-        if not ret:
-            time.sleep(0.01)
-            continue
+            ts_ms = int((time.perf_counter() - start_t) * 1000.0)
+            if ts_ms <= last_ts_ms:
+                ts_ms = last_ts_ms + 1
+            last_ts_ms = ts_ms
 
-        frame = cv2.flip(frame, 1)
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            detection_result = detector.detect_for_video(mp_image, ts_ms)
+            display_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
 
-        frame_timestamp_ms += 33
-        detection_result = detector.detect_for_video(mp_image, frame_timestamp_ms)
-
-        # Draw on frame for display
-        display_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
-        if detection_result.pose_landmarks:
-            landmarks = detection_result.pose_landmarks[0]
-            drawing_utils.draw_landmarks(
-                display_frame,
-                landmarks,
-                connections=PoseLandmarksConnections.POSE_LANDMARKS
+            image_landmarks = detection_result.pose_landmarks[0] if detection_result.pose_landmarks else None
+            world_landmarks = (
+                detection_result.pose_world_landmarks[0]
+                if detection_result.pose_world_landmarks
+                else None
             )
-            # Highlight right arm
-            h, w = display_frame.shape[:2]
-            for idx in [RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST]:
-                lm = landmarks[idx]
-                x, y = int(lm.x * w), int(lm.y * h)
-                cv2.circle(display_frame, (x, y), 10, (0, 0, 255), -1)
 
-        cv2.imshow('MediaPipe Pose', display_frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+            valid_pose = (
+                image_landmarks is not None
+                and world_landmarks is not None
+                and check_landmark_visibility(image_landmarks, world_landmarks)
+            )
 
-        # Put landmarks in queue for control thread
-        if detection_result.pose_landmarks:
+            if image_landmarks is not None:
+                drawing_utils.draw_landmarks(
+                    display_frame,
+                    image_landmarks,
+                    connections=PoseLandmarksConnections.POSE_LANDMARKS,
+                )
+                h, w = display_frame.shape[:2]
+                for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+                    lm = image_landmarks[idx]
+                    x, y = int(lm.x * w), int(lm.y * h)
+                    color = (0, 255, 0) if valid_pose else (0, 0, 255)
+                    cv2.circle(display_frame, (x, y), 10, color, -1)
+
+            # Deliver latest frame status to control loop (drop stale item if full)
+            payload = (world_landmarks if valid_pose else None, valid_pose)
+            if pose_queue.full():
+                try:
+                    pose_queue.get_nowait()
+                except queue.Empty:
+                    pass
             try:
-                pose_queue.put_nowait(detection_result.pose_landmarks[0])
+                pose_queue.put_nowait(payload)
             except queue.Full:
-                pass  # Drop old frame
+                pass
 
-    cap.release()
-    cv2.destroyAllWindows()
-    detector.close()
+            # Lightweight FPS computation
+            now_t = time.perf_counter()
+            dt = now_t - prev_t
+            prev_t = now_t
+            if dt > 0:
+                inst_fps = 1.0 / dt
+                fps = inst_fps if fps == 0.0 else (0.9 * fps + 0.1 * inst_fps)
 
-# ===================== MAIN CONTROL LOOP =====================
-# Start vision thread
-vision_t = threading.Thread(target=vision_thread, daemon=True)
-vision_t.start()
+            with hud_lock:
+                is_cal = hud_state["calibrating"]
+                is_rec = hud_state["recording"]
+                p_deg = hud_state["pitch_deg"]
+                r_deg = hud_state["roll_deg"]
+                e_deg = hud_state["elbow_deg"]
 
-print("\n=== POSE-TO-MUJOCO CONTROL STARTED ===")
-print("Controls:")
-print("  - Move your right arm in front of webcam")
-print("  - Press 'q' in webcam window to quit")
-print("  - ESC in MuJoCo viewer to exit")
-print("  - C in MuJoCo viewer to calibrate neutral pose (arm at side)")
-print()
+            if valid_pose:
+                cv2.putText(
+                    display_frame,
+                    f"Pitch: {p_deg:+.1f} deg | Roll: {r_deg:+.1f} deg | Elbow: {e_deg:+.1f} deg",
+                    (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (0, 255, 0),
+                    2,
+                )
+            else:
+                cv2.putText(
+                    display_frame,
+                    "TRACKING LOST - Arm frozen (show right arm)",
+                    (10, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2,
+                )
 
-# Load calibration from file
-load_calibration()
+            if is_cal:
+                cv2.putText(
+                    display_frame,
+                    "CALIBRATING: Hold right arm naturally at your side...",
+                    (10, 70),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 255, 255),
+                    2,
+                )
 
-# Smoothing: exponential moving average
-alpha = 0.3  # smoothing factor (lower = smoother, higher = more responsive)
-smoothed_targets = {name: 0.0 for name in right_arm_joints}
-last_print = 0
+            if is_rec:
+                cv2.putText(
+                    display_frame,
+                    "REC",
+                    (display_frame.shape[1] - 90, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2,
+                )
 
-# Viewer key callback
-def key_callback(key):
-    global running, calibration_mode
-    if key == 256:  # ESC
-        running = False
-        print("\nExiting...")
-    elif key == 67:  # C - calibrate
-        calibration_mode = True
-        print("\n[CALIBRATION] Press 'C' again with arm at side to capture neutral pose...")
+            cv2.putText(
+                display_frame,
+                f"FPS: {fps:.1f}",
+                (10, display_frame.shape[0] - 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+            )
 
-with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
-    viewer.cam.distance = 2.5
-    viewer.cam.azimuth = 90
-    viewer.cam.elevation = -15
-    viewer.cam.lookat = [0, 0, 1.0]
-    viewer.sync()
+            cv2.imshow("MediaPipe Pose - CameraBot Part 1", display_frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                running = False
+                break
+            elif key in (ord("c"), ord("C")):
+                start_calibration()
+            elif key in (ord("r"), ord("R")):
+                toggle_recording()
 
-    while viewer.is_running() and running:
-        # Get latest pose from vision thread
-        try:
-            landmarks = pose_queue.get_nowait()
+        cap.release()
+        cv2.destroyAllWindows()
+        detector.close()
 
-            # Check visibility
-            if (landmarks[RIGHT_SHOULDER].visibility > 0.5 and
-                landmarks[RIGHT_ELBOW].visibility > 0.5 and
-                landmarks[RIGHT_WRIST].visibility > 0.5):
+    def key_callback(key):
+        nonlocal running
+        if key == 256:  # ESC
+            running = False
+            print("\nExiting...")
+        elif key == 67:  # C
+            start_calibration()
+        elif key == 82:  # R
+            toggle_recording()
 
-                # Handle calibration mode
-                if calibration_mode:
-                    print("\n[CALIBRATION] Capturing neutral pose...")
-                    # Compute raw joint angles from current landmarks
-                    shoulder = get_landmark_3d(landmarks, RIGHT_SHOULDER)
-                    elbow = get_landmark_3d(landmarks, RIGHT_ELBOW)
-                    wrist = get_landmark_3d(landmarks, RIGHT_WRIST)
+    print("\n=== POSE-TO-MUJOCO CONTROL STARTED (PART 1) ===")
+    print("Controls:")
+    print("  - Move your right arm in front of the webcam")
+    print("  - Press 'C' (in MuJoCo viewer or webcam window) to calibrate neutral pose")
+    print("  - Press 'R' (in MuJoCo viewer or webcam window) to start/stop CSV recording")
+    print("  - Press 'q' in webcam window or ESC in MuJoCo viewer to exit\n")
 
-                    se_mp = elbow - shoulder
-                    ew_mp = wrist - elbow
+    vision_t = threading.Thread(target=vision_thread, daemon=True)
+    vision_t.start()
 
-                    se_robot = np.array([se_mp[2], -se_mp[0], -se_mp[1]])
-                    ew_robot = np.array([ew_mp[2], -ew_mp[0], -ew_mp[1]])
+    last_print = 0.0
+    last_valid_time = 0.0
+    tracking_active = False
+    was_tracking_lost = True
+    resume_counter = 0
+    prev_pitch = None
+    last_world_landmarks = None
+    last_raw_angles = None
+    last_record_time = 0.0
 
-                    se_norm = se_robot / (np.linalg.norm(se_robot) + 1e-6)
-                    ew_norm = ew_robot / (np.linalg.norm(ew_robot) + 1e-6)
-
-                    shoulder_pitch = np.arctan2(se_norm[0], se_norm[2])
-                    shoulder_roll = np.arctan2(-se_norm[1], se_norm[2])
-                    shoulder_yaw = np.arctan2(se_norm[1], se_norm[0])
-
-                    elbow_angle = calculate_angle(shoulder, elbow, wrist)
-                    elbow_joint = np.pi - elbow_angle
-
-                    wrist_roll = np.arctan2(ew_norm[1], ew_norm[0])
-
-                    # Store as neutral offsets
-                    neutral_offsets["right_shoulder_pitch_joint"] = shoulder_pitch
-                    neutral_offsets["right_shoulder_roll_joint"] = shoulder_roll
-                    neutral_offsets["right_shoulder_yaw_joint"] = shoulder_yaw
-                    neutral_offsets["right_elbow_joint"] = elbow_joint
-                    neutral_offsets["right_wrist_roll_joint"] = wrist_roll
-
-                    print("[CALIBRATION] Neutral offsets captured:")
-                    for name in right_arm_joints:
-                        val = neutral_offsets[name]
-                        print(f"  {name}: {val:.3f} rad ({np.degrees(val):.1f}°)")
-
-                    # Save to file
-                    save_calibration()
-
-                    # Reset smoothing targets to zero (calibrated neutral)
-                    for name in right_arm_joints:
-                        smoothed_targets[name] = 0.0
-
-                    calibration_mode = False
-                    print("[CALIBRATION] Done! Arm at side now maps to zero joint angles.")
-                else:
-                    # Map pose to joint targets (with calibration offset applied)
-                    raw_targets = map_pose_to_joints(landmarks)
-
-                    # Exponential smoothing
-                    for name in right_arm_joints:
-                        smoothed_targets[name] = alpha * raw_targets[name] + (1 - alpha) * smoothed_targets[name]
-
-        except queue.Empty:
-            pass  # No new pose data
-
-        # PD control for each right arm joint
-        for name in right_arm_joints:
-            aid = actuator_ids[name]
-            qpos_idx = qpos_indices[name]
-            qvel_idx = qvel_indices[name]
-
-            current_pos = data.qpos[qpos_idx]
-            current_vel = data.qvel[qvel_idx]
-            target_pos = smoothed_targets[name]
-
-            # PD control
-            torque = KP[name] * (target_pos - current_pos) - KD[name] * current_vel
-            torque = clamp_torque(torque, name)
-            data.ctrl[aid] = torque
-
-        # Step simulation
-        mujoco.mj_step(model, data)
+    with mujoco.viewer.launch_passive(controller.model, controller.data, key_callback=key_callback) as viewer:
+        viewer.cam.distance = 2.5
+        viewer.cam.azimuth = 90
+        viewer.cam.elevation = -15
+        viewer.cam.lookat = [0, 0, 1.0]
         viewer.sync()
 
-        # Print joint positions periodically
-        current_time = time.time()
-        if current_time - last_print > 0.1:
-            print("\r", end="")
-            for name in right_arm_joints:
-                qpos_idx = qpos_indices[name]
-                current = data.qpos[qpos_idx]
-                target = smoothed_targets[name]
-                error = target - current
-                print(f"  {name:30s}: cur={current:7.3f} tgt={target:7.3f} err={error:6.3f}", end="")
-            print("", end="", flush=True)
-            last_print = current_time
+        while viewer.is_running() and running:
+            now = time.perf_counter()
 
-        time.sleep(0.001)
+            # Drain latest vision state
+            latest_payload = None
+            while True:
+                try:
+                    latest_payload = pose_queue.get_nowait()
+                except queue.Empty:
+                    break
 
-print("\nDone!")
-running = False
-vision_t.join(timeout=1.0)
+            if latest_payload is not None:
+                world_landmarks, valid_pose = latest_payload
+                if valid_pose and world_landmarks is not None:
+                    last_valid_time = now
+                    last_world_landmarks = world_landmarks
+
+                    if calibration_requested:
+                        neutral_offsets = compute_calibration_offsets(world_landmarks)
+                        if save_calibration(neutral_offsets):
+                            print("[CALIBRATION] Success! Natural arm-at-side pose calibrated.")
+                        else:
+                            print("[CALIBRATION] Failed to write calibration file.")
+                        smoothed_targets = dict(DEFAULT_RIGHT_ARM_HANGING)
+                        prev_pitch = 0.0
+                        calibration_requested = False
+                        with hud_lock:
+                            hud_state["calibrating"] = False
+                    else:
+                        raw_angles = compute_raw_arm_angles(world_landmarks, prev_pitch=prev_pitch)
+                        prev_pitch = raw_angles["right_shoulder_pitch_joint"]
+                        last_raw_angles = raw_angles
+
+                        target_angles = apply_calibration_and_limits(
+                            raw_angles, controller.joint_ranges, neutral_offsets=neutral_offsets
+                        )
+
+                        if was_tracking_lost:
+                            was_tracking_lost = False
+                            resume_counter = 0
+                            print("\n[TRACKING] Resumed smoothly.")
+                        tracking_active = True
+
+                        # Smooth resume ramp prevents jumps if arm moved while out of view
+                        if resume_counter < RESUME_RAMP_FRAMES:
+                            resume_counter += 1
+                            eff_alpha = BASE_SMOOTHING_ALPHA * (resume_counter / RESUME_RAMP_FRAMES)
+                        else:
+                            eff_alpha = BASE_SMOOTHING_ALPHA
+
+                        for name in RIGHT_ARM_JOINTS:
+                            if name in ("right_shoulder_yaw_joint", "right_wrist_roll_joint"):
+                                smoothed_targets[name] = 0.0
+                            else:
+                                smoothed_targets[name] = (
+                                    eff_alpha * target_angles[name]
+                                    + (1.0 - eff_alpha) * smoothed_targets[name]
+                                )
+
+                        with hud_lock:
+                            hud_state["tracking_valid"] = True
+                            hud_state["pitch_deg"] = np.degrees(smoothed_targets["right_shoulder_pitch_joint"])
+                            hud_state["roll_deg"] = np.degrees(smoothed_targets["right_shoulder_roll_joint"])
+                            hud_state["elbow_deg"] = np.degrees(smoothed_targets["right_elbow_joint"])
+                else:
+                    # Explicit invalid frame -> freeze targets at last valid values
+                    if tracking_active:
+                        print("\n[TRACKING] TRACKING LOST - freezing right arm at last valid target.")
+                    tracking_active = False
+                    was_tracking_lost = True
+                    with hud_lock:
+                        hud_state["tracking_valid"] = False
+
+            # Also treat stale vision stream (>0.5s without valid landmarks) as tracking lost
+            if tracking_active and (now - last_valid_time > 0.5):
+                tracking_active = False
+                was_tracking_lost = True
+                print("\n[TRACKING] TRACKING LOST (timeout) - freezing right arm.")
+                with hud_lock:
+                    hud_state["tracking_valid"] = False
+
+            # Handle calibration timeout if no valid pose arrived
+            if calibration_requested and now > calibration_deadline:
+                calibration_requested = False
+                with hud_lock:
+                    hud_state["calibrating"] = False
+                print(
+                    f"\n[CALIBRATION] Failed: right arm was not clearly visible within "
+                    f"{CALIBRATION_TIMEOUT_SEC:.1f}s. Keeping previous calibration."
+                )
+
+            # Step physics (controls right arm + stabilizes legs, waist, left arm)
+            controller.step(smoothed_targets)
+            viewer.sync()
+
+            # Log CSV at ~30 Hz when recording is enabled
+            if recorder.is_recording and (now - last_record_time >= 1.0 / 30.0):
+                recorder.log_frame(last_world_landmarks, last_raw_angles, smoothed_targets, tracking_active)
+                last_record_time = now
+
+            if now - last_print > 0.1:
+                status_tag = "TRACKING" if tracking_active else "LOST"
+                print(
+                    f"\r[{status_tag:8s}] "
+                    f"pitch={smoothed_targets['right_shoulder_pitch_joint']:+.3f} "
+                    f"roll={smoothed_targets['right_shoulder_roll_joint']:+.3f} "
+                    f"elbow={smoothed_targets['right_elbow_joint']:+.3f} "
+                    f"yaw={smoothed_targets['right_shoulder_yaw_joint']:+.3f} "
+                    f"wrist={smoothed_targets['right_wrist_roll_joint']:+.3f}",
+                    end="",
+                    flush=True,
+                )
+                last_print = now
+
+            time.sleep(0.001)
+
+    running = False
+    if recorder.is_recording:
+        recorder.stop()
+    vision_t.join(timeout=1.5)
+    print("\nDone!")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="CameraBot Part 1: Webcam pose tracking -> MuJoCo G1")
+    parser.add_argument("--record", action="store_true", help="Start CSV session recording immediately")
+    args = parser.parse_args()
+    main(record_on_start=args.record)
