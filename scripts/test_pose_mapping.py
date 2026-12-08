@@ -23,6 +23,8 @@ if SCRIPTS_DIR not in sys.path:
 from g1_common import (  # noqa: E402
     DEFAULT_CALIBRATION_OFFSETS,
     G1_NEUTRAL_RIGHT_ELBOW,
+    GRIPPER_CLOSED_POS,
+    GRIPPER_OPEN_POS,
     MEDIAPIPE_MODEL_PATH,
     RIGHT_ARM_JOINTS,
     RIGHT_ELBOW,
@@ -303,6 +305,85 @@ def test_error_handling():
     print("  PASS: Missing/offline MediaPipe model raises clear RuntimeError without temp leftovers")
 
 
+def test_gripper_validation(controller):
+    print("\n=== G. HEADLESS DEX1 GRIPPER VALIDATION ===")
+    m, d = controller.model, controller.data
+    steps_1_5s = int(round(1.5 / m.opt.timestep))
+
+    f1_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "right_dex1_finger_link_1")
+    f2_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "right_dex1_finger_link_2")
+    arm_body_ids = {
+        mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b)
+        for b in (
+            "torso_link",
+            "right_shoulder_pitch_link",
+            "right_shoulder_roll_link",
+            "right_shoulder_yaw_link",
+            "right_elbow_link",
+            "right_dex1_base_link",
+        )
+    }
+
+    def check_no_unwanted_contacts(state_label):
+        for i in range(d.ncon):
+            c = d.contact[i]
+            b1 = int(m.geom_bodyid[c.geom1])
+            b2 = int(m.geom_bodyid[c.geom2])
+            pair = {b1, b2}
+            assert pair != {f1_bid, f2_bid}, (
+                f"Finger-to-finger collision detected during {state_label} (dist={c.dist:.5f})"
+            )
+            if f1_bid in pair or f2_bid in pair:
+                other = b2 if b1 in (f1_bid, f2_bid) else b1
+                assert other not in arm_body_ids, (
+                    f"Unwanted finger-to-arm contact detected during {state_label}: "
+                    f"{mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, other)}"
+                )
+
+    controller.reset_to_standing_pose(right_arm_pose={n: 0.0 for n in RIGHT_ARM_JOINTS})
+    targets = {n: 0.0 for n in RIGHT_ARM_JOINTS}
+
+    # Close gripper (-0.02 m) for 1.5s
+    targets["right_dex1_finger_joint_1"] = GRIPPER_CLOSED_POS
+    targets["right_dex1_finger_joint_2"] = GRIPPER_CLOSED_POS
+    for _ in range(steps_1_5s):
+        controller.step(targets)
+        check_no_unwanted_contacts("close")
+
+    q1_close = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_1"]])
+    q2_close = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_2"]])
+    assert q1_close <= -0.015, f"Finger 1 failed to close (<= -0.015): {q1_close:.5f}"
+    assert q2_close <= -0.015, f"Finger 2 failed to close (<= -0.015): {q2_close:.5f}"
+    assert abs(q1_close - q2_close) < 0.002, f"Asymmetric close: q1={q1_close:.5f}, q2={q2_close:.5f}"
+
+    # Open gripper (+0.0245 m) for 1.5s
+    targets["right_dex1_finger_joint_1"] = GRIPPER_OPEN_POS
+    targets["right_dex1_finger_joint_2"] = GRIPPER_OPEN_POS
+    for _ in range(steps_1_5s):
+        controller.step(targets)
+        check_no_unwanted_contacts("open")
+
+    q1_open = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_1"]])
+    q2_open = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_2"]])
+    assert q1_open >= 0.02, f"Finger 1 failed to open (>= 0.02): {q1_open:.5f}"
+    assert q2_open >= 0.02, f"Finger 2 failed to open (>= 0.02): {q2_open:.5f}"
+    assert abs(q1_open - q2_open) < 0.002, f"Asymmetric open: q1={q1_open:.5f}, q2={q2_open:.5f}"
+
+    # Also verify wrist roll moves cleanly with gripper attached
+    targets["right_wrist_roll_joint"] = 1.0
+    for _ in range(steps_1_5s):
+        controller.step(targets)
+        check_no_unwanted_contacts("wrist_roll")
+    q_wrist = float(d.qpos[controller.qpos_indices["right_wrist_roll_joint"]])
+    assert abs(q_wrist - 1.0) < 0.05, f"Wrist roll failed to reach 1.0 rad: {q_wrist:.4f}"
+
+    print(
+        f"  PASS: close=({q1_close:+.5f}, {q2_close:+.5f}) <= -0.015, "
+        f"open=({q1_open:+.5f}, {q2_open:+.5f}) >= +0.02, "
+        f"wrist_roll={q_wrist:+.4f}, 0 unwanted contacts"
+    )
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -310,7 +391,8 @@ def main():
     test_calibration_validation(controller)
     test_recording_and_replay(controller)
     test_error_handling()
-    print("\n=== ALL PART 1 AUTOMATED VALIDATIONS PASSED ===")
+    test_gripper_validation(controller)
+    print("\n=== ALL PART 1 & GRIPPER AUTOMATED VALIDATIONS PASSED ===")
 
 
 if __name__ == "__main__":

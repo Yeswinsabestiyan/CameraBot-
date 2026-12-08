@@ -20,7 +20,7 @@ print(f"Joint axis: {model.jnt_axis[jid]}")
 print(f"Actuator forcerange: {model.jnt_actfrcrange[jid]}")
 
 # Check the hand body inertia
-hand_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "right_wrist_roll_rubber_hand")
+hand_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "right_dex1_base_link")
 if hand_bid >= 0:
     print(f"\nHand body: id={hand_bid}")
     print(f"  mass: {model.body_mass[hand_bid]}")

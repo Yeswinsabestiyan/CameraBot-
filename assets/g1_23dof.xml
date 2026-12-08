@@ -192,14 +192,14 @@
                   <inertial pos="0.043853 -0.0001306 1.4003E-05" quat="1 0 0 0" mass="0.19138" diaginertia="7.4842E-05 5.861E-05 3.9364E-05"/>
                   <joint name="right_wrist_roll_joint" pos="0 0 0" axis="1 0 0" range="-1.97222 1.97222" actuatorfrcrange="-25 25"/>
                   <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
-                  <geom type="mesh" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
+                  <geom type="mesh" contype="0" conaffinity="0" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
                   <geom type="mesh" contype="1" conaffinity="1" group="0" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
                   <!-- Finger 1 (moves along -Y) -->
                   <body name="right_dex1_finger_link_1" pos="0 0 0">
                     <inertial pos="0.073453 -0.011173 0.0086355" quat="1 0 0 0" mass="0.086783" diaginertia="2.5583E-05 1.4549E-05 3.6013E-05"/>
                     <joint name="right_dex1_finger_joint_1" type="slide" pos="0 0 0" axis="0 -1 0" range="-0.02 0.0245" actuatorfrcrange="-20 20"/>
                     <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.41176 0.41176 0.41176 1" mesh="Dex1_finger_link_1"/>
-                    <geom type="mesh" rgba="0.41176 0.41176 0.41176 1" mesh="Dex1_finger_link_1"/>
+                    <geom type="mesh" contype="0" conaffinity="0" rgba="0.41176 0.41176 0.41176 1" mesh="Dex1_finger_link_1"/>
                     <geom type="mesh" contype="1" conaffinity="1" group="0" rgba="0.41176 0.41176 0.41176 1" mesh="dex1_col_1"/>
                   </body>
                   <!-- Finger 2 (moves along +Y) -->
@@ -207,7 +207,7 @@
                     <inertial pos="0.073453 0.011173 -0.0086355" quat="1 0 0 0" mass="0.086783" diaginertia="2.5583E-05 1.4549E-05 3.6013E-05"/>
                     <joint name="right_dex1_finger_joint_2" type="slide" pos="0 0 0" axis="0 1 0" range="-0.02 0.0245" actuatorfrcrange="-20 20"/>
                     <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.89804 0.91765 0.92941 1" mesh="Dex1_finger_link_2"/>
-                    <geom type="mesh" rgba="0.89804 0.91765 0.92941 1" mesh="Dex1_finger_link_2"/>
+                    <geom type="mesh" contype="0" conaffinity="0" rgba="0.89804 0.91765 0.92941 1" mesh="Dex1_finger_link_2"/>
                     <geom type="mesh" contype="1" conaffinity="1" group="0" rgba="0.89804 0.91765 0.92941 1" mesh="dex1_col_2"/>
                   </body>
                 </body>

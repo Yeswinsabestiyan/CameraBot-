@@ -111,14 +111,14 @@ RIGHT_ARM_KP = {
     "right_shoulder_roll_joint": 200.0,
     "right_shoulder_yaw_joint": 150.0,
     "right_elbow_joint": 200.0,
-    "right_wrist_roll_joint": 150.0,
+    "right_wrist_roll_joint": 25.0,
 }
 RIGHT_ARM_KD = {
     "right_shoulder_pitch_joint": 20.0,
     "right_shoulder_roll_joint": 20.0,
     "right_shoulder_yaw_joint": 15.0,
     "right_elbow_joint": 20.0,
-    "right_wrist_roll_joint": 15.0,
+    "right_wrist_roll_joint": 0.0,
 }
 
 # Dex1 gripper PD gains (force control for prismatic joints, ±20N force limit from MJCF)
@@ -248,16 +248,12 @@ class G1RobotController:
             else:
                 self.actuator_force_limits[name] = np.array([-np.inf, np.inf], dtype=float)
 
-            # Keep original force control for gripper (±20N from MJCF)
-            # Gripper will be controlled via PD in apply_controls
-            if name in RIGHT_GRIPPER_JOINTS:
-                # Use lower damping for gripper prismatic joints
-                self.model.dof_damping[self.qvel_indices[name]] = 1.0
-
             # Keep MJCF jnt_stiffness (0.0) untouched so no artificial spring fights the motors.
-            # Use lower damping for gripper prismatic joints to avoid overdamping
+            # Use lower damping for gripper prismatic joints and low-inertia Dex1 wrist to avoid instability/overdamping.
             if name in RIGHT_GRIPPER_JOINTS:
                 self.model.dof_damping[self.qvel_indices[name]] = 1.0
+            elif name == "right_wrist_roll_joint":
+                self.model.dof_damping[self.qvel_indices[name]] = 2.0
             else:
                 self.model.dof_damping[self.qvel_indices[name]] = float(dof_damping)
 
