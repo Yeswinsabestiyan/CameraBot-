@@ -290,24 +290,32 @@ def test_recording_and_replay(controller):
             make_world_landmarks(s, (0.2, 0.0, -0.28), (0.2, 0.0, -0.54)),
         ]
         for idx, lm in enumerate(poses):
-            raw = compute_raw_arm_angles(lm)
-            tgt = map_pose_to_joints(lm, controller.joint_ranges)
-            rec.log_frame(lm, raw, tgt, tracking_valid=True)
+            raw_right = compute_raw_arm_angles(lm)
+            raw_left = compute_raw_left_arm_angles(lm)
+            targets = map_pose_to_joints(lm, controller.joint_ranges)
+            tgt_right = {k: v for k, v in targets.items() if k.startswith("right_")}
+            tgt_left = {k: v for k, v in targets.items() if k.startswith("left_")}
+            rec.log_frame(lm, raw_right, raw_left, tgt_right, tgt_left,
+                          tracking_right_valid=True, tracking_left_valid=True)
             time.sleep(0.01)
             if idx == 1:
-                rec.log_frame(None, None, tgt, tracking_valid=False)
+                rec.log_frame(None, None, None, None, None,
+                              tracking_right_valid=False, tracking_left_valid=False)
                 time.sleep(0.01)
         rec.stop()
 
         frames = load_recording(csv_path)
         assert len(frames) == 4
-        assert frames[1]["tracking_status"] == "TRACKING"
-        assert frames[2]["tracking_status"] == "TRACKING_LOST"
+        assert frames[1]["tracking_right"] == "TRACKING"
+        assert frames[2]["tracking_right"] == "TRACKING_LOST"
+        assert frames[1]["tracking_left"] == "TRACKING"
+        assert frames[2]["tracking_left"] == "TRACKING_LOST"
 
         final_pos = replay(csv_path, speed=1.0, headless=True, settle_sec=2.0)
-        assert abs(final_pos["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 0.10
-        assert abs(final_pos["right_shoulder_yaw_joint"]) < 0.05
-        assert abs(final_pos["right_wrist_roll_joint"]) < 0.05
+        assert abs(final_pos["right"]["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 0.10
+        assert abs(final_pos["right"]["right_shoulder_yaw_joint"]) < 0.05
+        assert abs(final_pos["right"]["right_wrist_roll_joint"]) < 0.05
+        assert abs(final_pos["left"]["left_shoulder_pitch_joint"]) < 0.10  # Left arm at neutral
     print("  PASS: CSV session recording and headless MuJoCo replay verified")
 
 

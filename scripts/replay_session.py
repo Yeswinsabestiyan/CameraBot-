@@ -1,5 +1,5 @@
 """
-Replay a recorded Part 1 CSV session in MuJoCo (separate from live webcam tracking).
+Replay a recorded CameraBot Part 2 CSV session in MuJoCo (bilateral arm tracking).
 Reads joint targets from recordings/*.csv and drives the fixed-base G1 model.
 """
 import argparse
@@ -18,8 +18,19 @@ if SCRIPTS_DIR not in sys.path:
 from g1_common import (  # noqa: E402
     RECORDINGS_DIR,
     RIGHT_ARM_JOINTS,
+    LEFT_ARM_JOINTS,
     G1RobotController,
 )
+
+
+RIGHT_GRIPPER_JOINTS = [
+    "right_dex1_finger_joint_1",
+    "right_dex1_finger_joint_2",
+]
+LEFT_GRIPPER_JOINTS = [
+    "left_dex1_finger_joint_1",
+    "left_dex1_finger_joint_2",
+]
 
 
 def list_recordings(recordings_dir=RECORDINGS_DIR):
@@ -30,7 +41,7 @@ def list_recordings(recordings_dir=RECORDINGS_DIR):
 
 
 def load_recording(csv_path):
-    """Load recorded frames from CSV file."""
+    """Load recorded frames from CSV file (supports both Part 1 and Part 2 formats)."""
     abs_path = os.path.abspath(csv_path)
     if not os.path.exists(abs_path):
         raise FileNotFoundError(f"Recording file not found: {abs_path}")
@@ -38,29 +49,64 @@ def load_recording(csv_path):
     frames = []
     with open(abs_path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        required_cols = {
+        fieldnames = reader.fieldnames or []
+
+        # Detect format: Part 1 (right arm only) or Part 2 (bilateral)
+        is_bilateral = any("left_" in col for col in fieldnames)
+
+        # Required columns for right arm (always present)
+        required_right = {
             "timestamp",
-            "target_shoulder_pitch_rad",
-            "target_shoulder_roll_rad",
-            "target_shoulder_yaw_rad",
-            "target_elbow_rad",
-            "target_wrist_roll_rad",
-            "tracking_status",
+            "target_right_shoulder_pitch_rad",
+            "target_right_shoulder_roll_rad",
+            "target_right_shoulder_yaw_rad",
+            "target_right_elbow_rad",
+            "target_right_wrist_roll_rad",
         }
-        if not reader.fieldnames or not required_cols.issubset(set(reader.fieldnames)):
-            raise ValueError(f"CSV missing required columns: {sorted(required_cols)}")
+        required_left = {
+            "target_left_shoulder_pitch_rad",
+            "target_left_shoulder_roll_rad",
+            "target_left_shoulder_yaw_rad",
+            "target_left_elbow_rad",
+            "target_left_wrist_roll_rad",
+        }
+
+        if not required_right.issubset(set(fieldnames)):
+            raise ValueError(f"CSV missing required right arm columns: {sorted(required_right)}")
+        if is_bilateral and not required_left.issubset(set(fieldnames)):
+            raise ValueError(f"CSV missing required left arm columns: {sorted(required_left)}")
 
         for row in reader:
+            right_targets = {
+                "right_shoulder_pitch_joint": float(row["target_right_shoulder_pitch_rad"]),
+                "right_shoulder_roll_joint": float(row["target_right_shoulder_roll_rad"]),
+                "right_shoulder_yaw_joint": float(row["target_right_shoulder_yaw_rad"]),
+                "right_elbow_joint": float(row["target_right_elbow_rad"]),
+                "right_wrist_roll_joint": float(row["target_right_wrist_roll_rad"]),
+            }
+
+            if is_bilateral:
+                left_targets = {
+                    "left_shoulder_pitch_joint": float(row["target_left_shoulder_pitch_rad"]),
+                    "left_shoulder_roll_joint": float(row["target_left_shoulder_roll_rad"]),
+                    "left_shoulder_yaw_joint": float(row["target_left_shoulder_yaw_rad"]),
+                    "left_elbow_joint": float(row["target_left_elbow_rad"]),
+                    "left_wrist_roll_joint": float(row["target_left_wrist_roll_rad"]),
+                }
+            else:
+                # Part 1 format: left arm stays at neutral
+                left_targets = {name: 0.0 for name in LEFT_ARM_JOINTS}
+
+            # Tracking status: bilateral format has separate statuses
+            tracking_right = row.get("right_tracking_status", row.get("tracking_status", "unknown"))
+            tracking_left = row.get("left_tracking_status", "unknown")
+
             frames.append({
                 "timestamp": float(row["timestamp"]),
-                "targets": {
-                    "right_shoulder_pitch_joint": float(row["target_shoulder_pitch_rad"]),
-                    "right_shoulder_roll_joint": float(row["target_shoulder_roll_rad"]),
-                    "right_shoulder_yaw_joint": float(row["target_shoulder_yaw_rad"]),
-                    "right_elbow_joint": float(row["target_elbow_rad"]),
-                    "right_wrist_roll_joint": float(row["target_wrist_roll_rad"]),
-                },
-                "tracking_status": row["tracking_status"],
+                "right_targets": right_targets,
+                "left_targets": left_targets,
+                "tracking_right": tracking_right,
+                "tracking_left": tracking_left,
             })
 
     if not frames:
@@ -69,13 +115,17 @@ def load_recording(csv_path):
 
 
 def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
-    """Replay recorded right-arm targets in MuJoCo."""
+    """Replay recorded bilateral arm targets in MuJoCo."""
     if speed <= 0:
         raise ValueError("Playback speed must be positive")
 
     frames = load_recording(csv_path)
     controller = G1RobotController()
-    controller.reset_to_standing_pose(right_arm_pose=frames[0]["targets"])
+
+    # Initialize with first frame's targets
+    right_init = frames[0]["right_targets"]
+    left_init = frames[0]["left_targets"]
+    controller.reset_to_standing_pose(right_arm_pose=right_init, left_arm_pose=left_init)
 
     duration = frames[-1]["timestamp"] - frames[0]["timestamp"]
     print(f"Replaying {len(frames)} frames ({duration:.2f}s) from: {os.path.abspath(csv_path)} at {speed:.2f}x")
@@ -90,13 +140,19 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             target_ts = t0 + step * sim_dt * speed
             while idx + 1 < len(frames) and frames[idx + 1]["timestamp"] <= target_ts:
                 idx += 1
-            controller.step(frames[idx]["targets"])
-        final_pos = {
+            controller.step(frames[idx]["right_targets"], frames[idx]["left_targets"])
+        final_right = {
             name: float(controller.data.qpos[controller.qpos_indices[name]])
             for name in RIGHT_ARM_JOINTS
         }
-        print("Headless replay complete. Final right arm positions:", final_pos)
-        return final_pos
+        final_left = {
+            name: float(controller.data.qpos[controller.qpos_indices[name]])
+            for name in LEFT_ARM_JOINTS
+        }
+        print("Headless replay complete.")
+        print("Final right arm positions:", final_right)
+        print("Final left arm positions:", final_left)
+        return {"right": final_right, "left": final_left}
 
     running = True
 
@@ -122,13 +178,13 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             while idx + 1 < len(frames) and frames[idx + 1]["timestamp"] <= target_ts:
                 idx += 1
 
-            controller.step(frames[idx]["targets"])
+            controller.step(frames[idx]["right_targets"], frames[idx]["left_targets"])
             viewer.sync()
 
             if idx >= len(frames) - 1 and elapsed > duration + 1.0:
                 print("\nReplay finished. Press ESC or close the viewer window to exit.")
                 while viewer.is_running() and running:
-                    controller.step(frames[-1]["targets"])
+                    controller.step(frames[-1]["right_targets"], frames[-1]["left_targets"])
                     viewer.sync()
                     time.sleep(0.01)
                 break
@@ -139,7 +195,7 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Replay a recorded CameraBot Part 1 CSV session in MuJoCo")
+    parser = argparse.ArgumentParser(description="Replay a recorded CameraBot CSV session in MuJoCo (bilateral)")
     parser.add_argument("csv_path", nargs="?", help="Path to CSV recording (defaults to newest in recordings/)")
     parser.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (default: 1.0)")
     parser.add_argument("--list", action="store_true", help="List available recordings in recordings/")
@@ -160,7 +216,7 @@ def main():
     if csv_path is None:
         files = list_recordings()
         if not files:
-            print(f"No recordings found in {RECORDINGS_DIR}. Record one first using pose_to_mujoco.py ('R' key or --record).")
+            print(f"No recordings found in {RECORDINGS_DIR}. Record one first using pose_to_mujoco.py ('R' key).")
             sys.exit(1)
         csv_path = files[-1]
 
