@@ -44,6 +44,14 @@ RIGHT_ARM_JOINTS = [
     "right_wrist_roll_joint",
 ]
 
+LEFT_ARM_JOINTS = [
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "left_wrist_roll_joint",
+]
+
 # Dex1 gripper joints (prismatic, slide type, 41mm stroke per finger)
 # Names match the MJCF model (assets/g1_23dof.xml)
 RIGHT_GRIPPER_JOINTS = [
@@ -51,8 +59,19 @@ RIGHT_GRIPPER_JOINTS = [
     "right_dex1_finger_joint_2",
 ]
 
+LEFT_GRIPPER_JOINTS = [
+    "left_dex1_finger_joint_1",
+    "left_dex1_finger_joint_2",
+]
+
 # All right-side controllable joints (arm + gripper)
 RIGHT_CONTROL_JOINTS = RIGHT_ARM_JOINTS + RIGHT_GRIPPER_JOINTS
+
+# All left-side controllable joints (arm + gripper)
+LEFT_CONTROL_JOINTS = LEFT_ARM_JOINTS + LEFT_GRIPPER_JOINTS
+
+# All controllable joints (both arms + grippers)
+ALL_CONTROL_JOINTS = RIGHT_CONTROL_JOINTS + LEFT_CONTROL_JOINTS
 
 # In g1_23dof.xml, at right_elbow_joint == 0.0 the forearm points forward (+X)
 # at an interior angle of ~100.6 deg (1.756 rad) from the upper arm.
@@ -69,6 +88,23 @@ DEFAULT_RIGHT_ARM_HANGING = {
     "right_wrist_roll_joint": 0.0,
 }
 
+DEFAULT_LEFT_ARM_HANGING = {
+    "left_shoulder_pitch_joint": 0.0,
+    "left_shoulder_roll_joint": 0.0,
+    "left_shoulder_yaw_joint": 0.0,
+    "left_elbow_joint": G1_NEUTRAL_RIGHT_ELBOW,
+    "left_wrist_roll_joint": 0.0,
+}
+
+# Natural standing hold for the left arm when single-arm callers omit left_arm_targets.
+DEFAULT_LEFT_ARM_STANDING = {
+    "left_shoulder_pitch_joint": 0.0,
+    "left_shoulder_roll_joint": 0.15,
+    "left_shoulder_yaw_joint": 0.0,
+    "left_elbow_joint": G1_NEUTRAL_RIGHT_ELBOW,
+    "left_wrist_roll_joint": 0.0,
+}
+
 # Dex1 gripper default positions matching MJCF joint limits
 # Joint range from MJCF: range="-0.02 0.0245" (41mm stroke = 0.0445m total, centered near 0)
 GRIPPER_OPEN_POS = 0.0245   # Max extension (joint limit)
@@ -79,9 +115,14 @@ DEFAULT_RIGHT_GRIPPER = {
     "right_dex1_finger_joint_2": GRIPPER_OPEN_POS,
 }
 
-# Safe standing pose for all 18 non-tracked joints (12 leg, 1 waist, 5 left arm).
+DEFAULT_LEFT_GRIPPER = {
+    "left_dex1_finger_joint_1": GRIPPER_OPEN_POS,
+    "left_dex1_finger_joint_2": GRIPPER_OPEN_POS,
+}
+
+# Safe standing pose for all non-tracked joints (12 leg, 1 waist).
 # Legs at 0.0 place foot contact spheres ~1.1 mm above floor (z = 0) with zero collision.
-# Left arm uses slight outward roll (+0.15 rad) and relaxed elbow (+1.25 rad) so it hangs naturally.
+# Arm joints are NOT included here - they are actively controlled via apply_controls().
 SAFE_STANDING_POSE = {
     "left_hip_pitch_joint": 0.0,
     "left_hip_roll_joint": 0.0,
@@ -96,15 +137,11 @@ SAFE_STANDING_POSE = {
     "right_ankle_pitch_joint": 0.0,
     "right_ankle_roll_joint": 0.0,
     "waist_yaw_joint": 0.0,
-    "left_shoulder_pitch_joint": 0.0,
-    "left_shoulder_roll_joint": 0.15,
-    "left_shoulder_yaw_joint": 0.0,
-    "left_elbow_joint": 1.25,
-    "left_wrist_roll_joint": 0.0,
 }
 
-# Include gripper in standing pose (open by default)
+# Include both grippers in standing pose (open by default) - they are stabilized, not actively tracked
 SAFE_STANDING_POSE.update(DEFAULT_RIGHT_GRIPPER)
+SAFE_STANDING_POSE.update(DEFAULT_LEFT_GRIPPER)
 
 RIGHT_ARM_KP = {
     "right_shoulder_pitch_joint": 200.0,
@@ -121,6 +158,21 @@ RIGHT_ARM_KD = {
     "right_wrist_roll_joint": 0.0,
 }
 
+LEFT_ARM_KP = {
+    "left_shoulder_pitch_joint": 200.0,
+    "left_shoulder_roll_joint": 200.0,
+    "left_shoulder_yaw_joint": 150.0,
+    "left_elbow_joint": 200.0,
+    "left_wrist_roll_joint": 25.0,
+}
+LEFT_ARM_KD = {
+    "left_shoulder_pitch_joint": 20.0,
+    "left_shoulder_roll_joint": 20.0,
+    "left_shoulder_yaw_joint": 15.0,
+    "left_elbow_joint": 20.0,
+    "left_wrist_roll_joint": 0.0,
+}
+
 # Dex1 gripper PD gains (force control for prismatic joints, ±20N force limit from MJCF)
 # Conservative gains to avoid force saturation and oscillation
 RIGHT_GRIPPER_KP = {
@@ -132,9 +184,22 @@ RIGHT_GRIPPER_KD = {
     "right_dex1_finger_joint_2": 10.0,
 }
 
+LEFT_GRIPPER_KP = {
+    "left_dex1_finger_joint_1": 200.0,
+    "left_dex1_finger_joint_2": 200.0,
+}
+LEFT_GRIPPER_KD = {
+    "left_dex1_finger_joint_1": 10.0,
+    "left_dex1_finger_joint_2": 10.0,
+}
+
 # Combined control gains for all right-side joints
 RIGHT_CONTROL_KP = {**RIGHT_ARM_KP, **RIGHT_GRIPPER_KP}
 RIGHT_CONTROL_KD = {**RIGHT_ARM_KD, **RIGHT_GRIPPER_KD}
+
+# Combined control gains for all left-side joints
+LEFT_CONTROL_KP = {**LEFT_ARM_KP, **LEFT_GRIPPER_KP}
+LEFT_CONTROL_KD = {**LEFT_ARM_KD, **LEFT_GRIPPER_KD}
 
 STABILIZED_KP = {
     "left_hip_pitch_joint": 200.0,
@@ -177,7 +242,7 @@ STABILIZED_KD = {
     "left_wrist_roll_joint": 10.0,
 }
 
-DEFAULT_CALIBRATION_OFFSETS = {name: 0.0 for name in RIGHT_CONTROL_JOINTS}
+DEFAULT_CALIBRATION_OFFSETS = {name: 0.0 for name in ALL_CONTROL_JOINTS}
 
 
 def ensure_pose_landmarker_model(model_path=MEDIAPIPE_MODEL_PATH):
@@ -225,7 +290,9 @@ class G1RobotController:
         self.qvel_indices = {}
         self.actuator_force_limits = {}
 
-        all_joints = list(SAFE_STANDING_POSE.keys()) + list(RIGHT_ARM_JOINTS) + list(RIGHT_GRIPPER_JOINTS)
+        all_joints = list(SAFE_STANDING_POSE.keys()) + list(ALL_CONTROL_JOINTS)
+        # Also include arm joints for joint registration (they're not in SAFE_STANDING_POSE anymore)
+        all_joints += list(RIGHT_ARM_JOINTS) + list(LEFT_ARM_JOINTS)
         for name in all_joints:
             jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
             aid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
@@ -250,9 +317,9 @@ class G1RobotController:
 
             # Keep MJCF jnt_stiffness (0.0) untouched so no artificial spring fights the motors.
             # Use lower damping for gripper prismatic joints and low-inertia Dex1 wrist to avoid instability/overdamping.
-            if name in RIGHT_GRIPPER_JOINTS:
+            if name in RIGHT_GRIPPER_JOINTS or name in LEFT_GRIPPER_JOINTS:
                 self.model.dof_damping[self.qvel_indices[name]] = 1.0
-            elif name == "right_wrist_roll_joint":
+            elif name == "right_wrist_roll_joint" or name == "left_wrist_roll_joint":
                 self.model.dof_damping[self.qvel_indices[name]] = 2.0
             else:
                 self.model.dof_damping[self.qvel_indices[name]] = float(dof_damping)
@@ -270,16 +337,37 @@ class G1RobotController:
         low, high = self.actuator_force_limits[joint_name]
         return float(np.clip(torque, low, high))
 
-    def reset_to_standing_pose(self, right_arm_pose=None):
+    def reset_to_standing_pose(self, right_arm_pose=None, left_arm_pose=None):
         """Initialize the fixed-base robot in a safe standing pose."""
         mujoco.mj_resetData(self.model, self.data)
         for name, target in self.standing_targets.items():
             self.data.qpos[self.qpos_indices[name]] = target
 
-        arm_init = right_arm_pose if right_arm_pose is not None else {n: 0.0 for n in RIGHT_ARM_JOINTS}
+        # Default arm poses (hanging naturally)
+        default_right_arm = {
+            "right_shoulder_pitch_joint": 0.0,
+            "right_shoulder_roll_joint": -0.15,
+            "right_shoulder_yaw_joint": 0.0,
+            "right_elbow_joint": 1.25,
+            "right_wrist_roll_joint": 0.0,
+        }
+        default_left_arm = DEFAULT_LEFT_ARM_STANDING
+
+        right_init = right_arm_pose if right_arm_pose is not None else default_right_arm
         for name in RIGHT_ARM_JOINTS:
-            val = arm_init.get(name, 0.0)
+            val = right_init.get(name, 0.0)
             self.data.qpos[self.qpos_indices[name]] = self.clamp_to_range(val, name)
+
+        left_init = left_arm_pose if left_arm_pose is not None else default_left_arm
+        for name in LEFT_ARM_JOINTS:
+            val = left_init.get(name, 0.0)
+            self.data.qpos[self.qpos_indices[name]] = self.clamp_to_range(val, name)
+
+        # Initialize grippers to open position
+        for name in RIGHT_GRIPPER_JOINTS:
+            self.data.qpos[self.qpos_indices[name]] = GRIPPER_OPEN_POS
+        for name in LEFT_GRIPPER_JOINTS:
+            self.data.qpos[self.qpos_indices[name]] = GRIPPER_OPEN_POS
 
         self.data.qvel[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
@@ -296,11 +384,14 @@ class G1RobotController:
         torque = kp * (clamped_target - current_pos) - kd * current_vel
         self.data.ctrl[aid] = self.clamp_torque(torque, name)
 
-    def apply_controls(self, right_arm_targets):
-        """Apply independent PD control to right arm + gripper and standing-hold PD control to all other joints."""
+    def apply_controls(self, right_arm_targets, left_arm_targets=None):
+        """Apply independent PD control to both arms + grippers and standing-hold PD control to all other joints."""
+        if left_arm_targets is None:
+            left_arm_targets = DEFAULT_LEFT_ARM_STANDING
+
         for name, target in self.standing_targets.items():
-            # Skip gripper joints - they are controlled via right_arm_targets
-            if name in RIGHT_GRIPPER_JOINTS:
+            # Skip gripper joints - they are controlled via arm targets
+            if name in RIGHT_GRIPPER_JOINTS or name in LEFT_GRIPPER_JOINTS:
                 continue
             self._apply_pd(name, target, STABILIZED_KP[name], STABILIZED_KD[name])
 
@@ -312,9 +403,17 @@ class G1RobotController:
             target = right_arm_targets.get(name, GRIPPER_OPEN_POS)
             self._apply_pd(name, target, RIGHT_GRIPPER_KP[name], RIGHT_GRIPPER_KD[name])
 
-    def step(self, right_arm_targets):
+        for name in LEFT_ARM_JOINTS:
+            target = left_arm_targets.get(name, 0.0)
+            self._apply_pd(name, target, LEFT_ARM_KP[name], LEFT_ARM_KD[name])
+
+        for name in LEFT_GRIPPER_JOINTS:
+            target = left_arm_targets.get(name, GRIPPER_OPEN_POS)
+            self._apply_pd(name, target, LEFT_GRIPPER_KP[name], LEFT_GRIPPER_KD[name])
+
+    def step(self, right_arm_targets, left_arm_targets=None):
         """Apply controls and advance MuJoCo physics by one step."""
-        self.apply_controls(right_arm_targets)
+        self.apply_controls(right_arm_targets, left_arm_targets)
         mujoco.mj_step(self.model, self.data)
 
 
@@ -476,28 +575,135 @@ def compute_raw_arm_angles(landmarks, prev_pitch=None):
     }
 
 
+def compute_raw_left_arm_angles(landmarks, prev_pitch=None):
+    """Compute uncalibrated G1 left-arm joint angles from 3D MediaPipe landmarks.
+
+    Uses anatomical-left landmarks (12, 14, 16) which appear on the LEFT side
+    of the mirrored webcam image.
+
+    Kinematics match assets/g1_23dof.xml (mirrored from right arm):
+      - left_shoulder_pitch_joint (axis +Y): 0 = arm down (-Z), negative = raise forward (+X).
+      - left_shoulder_roll_joint  (axis +X): 0 = arm down (-Z), POSITIVE = raise sideways left (+Y).
+      - left_shoulder_yaw_joint   (axis +Z): fixed to 0.0 (unobservable from 3 landmarks).
+      - left_elbow_joint          (axis +Y): +1.386 = straight arm, 0.0 = ~100 deg bent, negative = flexed.
+      - left_wrist_roll_joint     (axis +X): fixed to 0.0 (unobservable from 3 landmarks).
+    """
+    if landmarks is None or len(landmarks) <= LEFT_WRIST:
+        return dict(DEFAULT_LEFT_ARM_HANGING)
+
+    pts = []
+    for idx in (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST):
+        lm = landmarks[idx]
+        if lm.x is None or lm.y is None or lm.z is None:
+            return dict(DEFAULT_LEFT_ARM_HANGING)
+        pt = np.array([lm.x, lm.y, lm.z], dtype=float)
+        if not np.all(np.isfinite(pt)):
+            return dict(DEFAULT_LEFT_ARM_HANGING)
+        pts.append(pt)
+
+    shoulder, elbow, wrist = pts
+    se = elbow - shoulder
+    ew = wrist - elbow
+    if float(np.linalg.norm(se)) < MIN_VECTOR_NORM or float(np.linalg.norm(ew)) < MIN_VECTOR_NORM:
+        return dict(DEFAULT_LEFT_ARM_HANGING)
+
+    se_robot = mp_to_robot_vector(se)
+    se_norm_len = float(np.linalg.norm(se_robot))
+    if se_norm_len < MIN_VECTOR_NORM:
+        return dict(DEFAULT_LEFT_ARM_HANGING)
+
+    u = se_robot / se_norm_len
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    r_xz = float(np.hypot(ux, uz))
+
+    # Left shoulder roll: angle away from sagittal (X-Z) plane toward +Y (positive = abduction).
+    # This is MIRRORED from right arm: right uses negative for side raise, left uses positive.
+    shoulder_roll = float(np.arctan2(uy, r_xz))
+
+    # When raising the arm sideways above shoulder height (uz > 0, uy > 0, |ux| < |uy|),
+    # smoothly continue roll past +pi/2 so pitch does not jump by +/-180 deg.
+    if uz > 0.0 and uy > 0.0 and abs(ux) < abs(uy):
+        w_lat = float(np.clip(1.0 - abs(ux) / (abs(uy) + 1e-6), 0.0, 1.0))
+        roll_lat = float(np.arctan2(uy, -uz))
+        shoulder_roll = w_lat * roll_lat + (1.0 - w_lat) * shoulder_roll
+
+    # Shoulder pitch: same as right arm (negative raises forward)
+    if r_xz < MIN_VECTOR_NORM:
+        shoulder_pitch = 0.0
+    else:
+        if shoulder_roll > np.pi / 2.0:
+            raw_pitch = float(np.arctan2(ux, uz))
+        elif uz > 0.85 and abs(ux) < 0.05:
+            raw_pitch = -np.pi
+        else:
+            raw_pitch = float(np.arctan2(-ux, -uz))
+
+        if prev_pitch is not None:
+            candidates = (raw_pitch, raw_pitch - 2.0 * np.pi, raw_pitch + 2.0 * np.pi)
+            raw_pitch = min(candidates, key=lambda c: abs(c - prev_pitch))
+
+        singularity_weight = float(np.clip((r_xz - 0.15) / 0.35, 0.0, 1.0))
+        shoulder_pitch = raw_pitch * singularity_weight
+
+    # Elbow interior angle: same as right arm
+    elbow_interior = calculate_angle(shoulder, elbow, wrist)
+    elbow_joint = float(elbow_interior - ELBOW_STRAIGHT_OFFSET)
+
+    return {
+        "left_shoulder_pitch_joint": shoulder_pitch,
+        "left_shoulder_roll_joint": shoulder_roll,
+        "left_shoulder_yaw_joint": 0.0,
+        "left_elbow_joint": elbow_joint,
+        "left_wrist_roll_joint": 0.0,
+    }
+
+
 def apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=None):
-    """Subtract calibration offsets, force unobservable joints to 0, and clip to MJCF ranges."""
+    """Subtract calibration offsets, force unobservable joints to 0, and clip to MJCF ranges.
+
+    Supports right-arm-only, left-arm-only, or bilateral raw_angles inputs.
+    """
     offsets = neutral_offsets if neutral_offsets is not None else DEFAULT_CALIBRATION_OFFSETS
     targets = {}
-    for name in RIGHT_ARM_JOINTS:
-        if name in ("right_shoulder_yaw_joint", "right_wrist_roll_joint"):
-            targets[name] = 0.0
+
+    side_specs = (
+        (
+            RIGHT_ARM_JOINTS,
+            RIGHT_GRIPPER_JOINTS,
+            ("right_shoulder_yaw_joint", "right_wrist_roll_joint"),
+        ),
+        (
+            LEFT_ARM_JOINTS,
+            LEFT_GRIPPER_JOINTS,
+            ("left_shoulder_yaw_joint", "left_wrist_roll_joint"),
+        ),
+    )
+
+    for arm_joints, gripper_joints, unobservable_joints in side_specs:
+        if not any(name in raw_angles for name in arm_joints + gripper_joints):
             continue
-        calibrated = float(raw_angles[name]) - float(offsets.get(name, 0.0))
-        low, high = joint_ranges[name]
-        targets[name] = float(np.clip(calibrated, low, high))
-    # Gripper joints: apply calibration offset and clip (no forcing to 0)
-    for name in RIGHT_GRIPPER_JOINTS:
-        calibrated = float(raw_angles.get(name, GRIPPER_OPEN_POS)) - float(offsets.get(name, 0.0))
-        low, high = joint_ranges[name]
-        targets[name] = float(np.clip(calibrated, low, high))
+        for name in arm_joints:
+            if name in unobservable_joints:
+                targets[name] = 0.0
+                continue
+            if name not in raw_angles:
+                continue
+            calibrated = float(raw_angles[name]) - float(offsets.get(name, 0.0))
+            low, high = joint_ranges[name]
+            targets[name] = float(np.clip(calibrated, low, high))
+        for name in gripper_joints:
+            calibrated = float(raw_angles.get(name, GRIPPER_OPEN_POS)) - float(offsets.get(name, 0.0))
+            low, high = joint_ranges[name]
+            targets[name] = float(np.clip(calibrated, low, high))
+
     return targets
 
 
-def map_pose_to_joints(landmarks, joint_ranges, neutral_offsets=None, prev_pitch=None):
-    """Map 3D MediaPipe landmarks to calibrated, joint-limit-clamped G1 right-arm targets."""
-    raw_angles = compute_raw_arm_angles(landmarks, prev_pitch=prev_pitch)
+def map_pose_to_joints(landmarks, joint_ranges, neutral_offsets=None, prev_pitch=None, prev_left_pitch=None):
+    """Map 3D MediaPipe landmarks to calibrated, joint-limit-clamped G1 right-arm + left-arm targets."""
+    raw_right = compute_raw_arm_angles(landmarks, prev_pitch=prev_pitch)
+    raw_left = compute_raw_left_arm_angles(landmarks, prev_pitch=prev_left_pitch)
+    raw_angles = {**raw_right, **raw_left}
     return apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=neutral_offsets)
 
 
@@ -510,16 +716,25 @@ def compute_calibration_offsets(landmarks):
     on the G1 elbow is a ~100 deg forward bend rather than a hanging arm.
     Yaw and wrist roll remain 0.0 in Part 1.
     Gripper joints have 0.0 offset (open position at neutral).
+    Computes offsets for BOTH left and right arms.
     """
-    raw = compute_raw_arm_angles(landmarks)
+    raw_right = compute_raw_arm_angles(landmarks)
+    raw_left = compute_raw_left_arm_angles(landmarks)
     return {
-        "right_shoulder_pitch_joint": float(raw["right_shoulder_pitch_joint"]),
-        "right_shoulder_roll_joint": float(raw["right_shoulder_roll_joint"]),
+        "right_shoulder_pitch_joint": float(raw_right["right_shoulder_pitch_joint"]),
+        "right_shoulder_roll_joint": float(raw_right["right_shoulder_roll_joint"]),
         "right_shoulder_yaw_joint": 0.0,
-        "right_elbow_joint": float(raw["right_elbow_joint"] - G1_NEUTRAL_RIGHT_ELBOW),
+        "right_elbow_joint": float(raw_right["right_elbow_joint"] - G1_NEUTRAL_RIGHT_ELBOW),
         "right_wrist_roll_joint": 0.0,
         "right_dex1_finger_joint_1": 0.0,
         "right_dex1_finger_joint_2": 0.0,
+        "left_shoulder_pitch_joint": float(raw_left["left_shoulder_pitch_joint"]),
+        "left_shoulder_roll_joint": float(raw_left["left_shoulder_roll_joint"]),
+        "left_shoulder_yaw_joint": 0.0,
+        "left_elbow_joint": float(raw_left["left_elbow_joint"] - G1_NEUTRAL_RIGHT_ELBOW),
+        "left_wrist_roll_joint": 0.0,
+        "left_dex1_finger_joint_1": 0.0,
+        "left_dex1_finger_joint_2": 0.0,
     }
 
 
@@ -537,7 +752,9 @@ def load_calibration(calibration_file=CALIBRATION_FILE):
             raise ValueError("Calibration JSON root must be an object/dict")
 
         for name in ("right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_elbow_joint",
-                     "right_dex1_finger_joint_1", "right_dex1_finger_joint_2"):
+                     "right_dex1_finger_joint_1", "right_dex1_finger_joint_2",
+                     "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_elbow_joint",
+                     "left_dex1_finger_joint_1", "left_dex1_finger_joint_2"):
             if name in data:
                 val = float(data[name])
                 if not np.isfinite(val):
@@ -545,7 +762,7 @@ def load_calibration(calibration_file=CALIBRATION_FILE):
                 offsets[name] = val
 
         print(f"[CALIBRATION] Loaded calibration from {calibration_file}")
-        for name in RIGHT_CONTROL_JOINTS:
+        for name in ALL_CONTROL_JOINTS:
             val = offsets[name]
             print(f"  {name}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
         return offsets
@@ -558,7 +775,9 @@ def save_calibration(offsets, calibration_file=CALIBRATION_FILE):
     """Save neutral pose offsets to JSON, creating parent directories automatically."""
     clean_offsets = dict(DEFAULT_CALIBRATION_OFFSETS)
     for name in ("right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_elbow_joint",
-                 "right_dex1_finger_joint_1", "right_dex1_finger_joint_2"):
+                 "right_dex1_finger_joint_1", "right_dex1_finger_joint_2",
+                 "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_elbow_joint",
+                 "left_dex1_finger_joint_1", "left_dex1_finger_joint_2"):
         val = float(offsets.get(name, 0.0))
         if not np.isfinite(val):
             print(f"[CALIBRATION] Failed to save: non-finite offset for {name}")
@@ -571,7 +790,7 @@ def save_calibration(offsets, calibration_file=CALIBRATION_FILE):
         with open(abs_file, "w", encoding="utf-8") as f:
             json.dump(clean_offsets, f, indent=2)
         print(f"[CALIBRATION] Saved calibration to {abs_file}")
-        for name in RIGHT_CONTROL_JOINTS:
+        for name in ALL_CONTROL_JOINTS:
             val = clean_offsets[name]
             print(f"  {name}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
         return True

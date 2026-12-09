@@ -22,19 +22,28 @@ if SCRIPTS_DIR not in sys.path:
 
 from g1_common import (  # noqa: E402
     DEFAULT_CALIBRATION_OFFSETS,
+    DEFAULT_LEFT_ARM_STANDING,
     G1_NEUTRAL_RIGHT_ELBOW,
     GRIPPER_CLOSED_POS,
     GRIPPER_OPEN_POS,
+    LEFT_ARM_JOINTS,
+    LEFT_ELBOW,
+    LEFT_GRIPPER_JOINTS,
+    LEFT_SHOULDER,
+    LEFT_WRIST,
     MEDIAPIPE_MODEL_PATH,
     RIGHT_ARM_JOINTS,
     RIGHT_ELBOW,
+    RIGHT_GRIPPER_JOINTS,
     RIGHT_SHOULDER,
     RIGHT_WRIST,
     SAFE_STANDING_POSE,
     G1RobotController,
+    apply_calibration_and_limits,
     check_landmark_visibility,
     compute_calibration_offsets,
     compute_raw_arm_angles,
+    compute_raw_left_arm_angles,
     ensure_pose_landmarker_model,
     load_calibration,
     map_pose_to_joints,
@@ -60,6 +69,16 @@ def make_world_landmarks(shoulder, elbow, wrist, visibility=1.0):
     return lms
 
 
+def make_bilateral_world_landmarks(
+    r_shoulder, r_elbow, r_wrist, l_shoulder, l_elbow, l_wrist, visibility=1.0
+):
+    lms = make_world_landmarks(r_shoulder, r_elbow, r_wrist, visibility=visibility)
+    lms[LEFT_SHOULDER] = FakeLandmark(*l_shoulder, visibility=visibility)
+    lms[LEFT_ELBOW] = FakeLandmark(*l_elbow, visibility=visibility)
+    lms[LEFT_WRIST] = FakeLandmark(*l_wrist, visibility=visibility)
+    return lms
+
+
 def test_model_validation():
     print("\n=== A. MODEL VALIDATION ===")
     controller = G1RobotController()
@@ -67,13 +86,13 @@ def test_model_validation():
 
     floating_jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "floating_base_joint")
     assert floating_jid < 0, "floating_base_joint must be removed for fixed-base standing"
-    # 25 DOFs: 23 original + 2 gripper (right_dex1_finger_joint_1, right_dex1_finger_joint_2)
-    assert m.nq == 25 and m.nv == 25 and m.njnt == 25 and m.nu == 25
-    # 33 meshes: 29 original + 4 Dex1 gripper meshes
+    # 27 DOFs: 23 original + 2 right gripper + 2 left gripper
+    assert m.nq == 27 and m.nv == 27 and m.njnt == 27 and m.nu == 27
+    # 33 meshes: 29 original + 4 Dex1 gripper meshes (shared between left/right)
     assert m.nmesh == 33, f"Expected 33 meshes, got {m.nmesh}"
     assert os.path.exists(MEDIAPIPE_MODEL_PATH), f"Missing MediaPipe model: {MEDIAPIPE_MODEL_PATH}"
 
-    for name in RIGHT_ARM_JOINTS:
+    for name in RIGHT_ARM_JOINTS + LEFT_ARM_JOINTS:
         jid = controller.joint_ids[name]
         assert m.jnt_stiffness[jid] == 0.0, f"Unexpected non-zero stiffness on {name}"
 
@@ -83,28 +102,30 @@ def test_model_validation():
     assert np.allclose(p0, [0.0, 0.0, 0.793], atol=1e-6), f"Unexpected pelvis pos: {p0}"
 
     neutral_arm = {n: 0.0 for n in RIGHT_ARM_JOINTS}
+    left_neutral = {n: 0.0 for n in LEFT_ARM_JOINTS}
     for _ in range(500):
-        controller.step(neutral_arm)
+        controller.step(neutral_arm, left_neutral)
     p1 = d.xpos[pelvis_bid].copy()
     assert np.allclose(p1, p0, atol=1e-6), f"Pelvis moved: {p0} -> {p1}"
-    print(f"  PASS: Fixed pelvis at {np.round(p1, 4)}, 33 meshes loaded, 25 DOFs, stiffness=0")
+    print(f"  PASS: Fixed pelvis at {np.round(p1, 4)}, 33 meshes loaded, 27 DOFs, stiffness=0")
     return controller
 
 
 def test_physics_validation(controller):
     print("\n=== B. PHYSICS VALIDATION ===")
-    controller.reset_to_standing_pose(right_arm_pose={n: 0.0 for n in RIGHT_ARM_JOINTS})
-    targets = {
+    controller.reset_to_standing_pose(right_arm_pose={n: 0.0 for n in RIGHT_ARM_JOINTS}, left_arm_pose={n: 0.0 for n in LEFT_ARM_JOINTS})
+    right_targets = {
         "right_shoulder_pitch_joint": -1.0,
         "right_shoulder_roll_joint": 0.0,
         "right_shoulder_yaw_joint": 0.0,
         "right_elbow_joint": 1.2,
         "right_wrist_roll_joint": 0.0,
     }
+    left_targets = {n: 0.0 for n in LEFT_ARM_JOINTS}
 
     max_standing_dev = 0.0
     for _ in range(1500):  # 3.0s
-        controller.step(targets)
+        controller.step(right_targets, left_targets)
         # Check actuator force limits and joint limits at every step
         for name, aid in controller.actuator_ids.items():
             f_low, f_high = controller.actuator_force_limits[name]
@@ -384,6 +405,118 @@ def test_gripper_validation(controller):
     )
 
 
+def test_bilateral_and_regressions(controller):
+    print("\n=== H. BILATERAL & SINGLE-ARM REGRESSION VALIDATIONS ===")
+    m, d = controller.model, controller.data
+    jr = controller.joint_ranges
+
+    # 1. Right-arm-only apply_calibration_and_limits (pose_to_mujoco.py runtime path)
+    r_s = (0.2, 0.0, 0.0)
+    r_pose = make_world_landmarks(r_s, (0.2, 0.0, -0.28), (0.2, 0.0, -0.54))
+    raw_right_only = compute_raw_arm_angles(r_pose)
+    offsets = dict(DEFAULT_CALIBRATION_OFFSETS)
+    offsets["right_shoulder_pitch_joint"] = -0.1
+    calibrated_right = apply_calibration_and_limits(raw_right_only, jr, neutral_offsets=offsets)
+    assert set(RIGHT_ARM_JOINTS + RIGHT_GRIPPER_JOINTS).issubset(calibrated_right.keys())
+    assert not any(k in calibrated_right for k in LEFT_ARM_JOINTS + LEFT_GRIPPER_JOINTS)
+    assert abs(calibrated_right["right_shoulder_pitch_joint"] - (-np.pi / 2 + 0.1)) < 0.05
+    assert calibrated_right["right_shoulder_yaw_joint"] == 0.0
+    assert calibrated_right["right_wrist_roll_joint"] == 0.0
+
+    # 2. Bilateral apply_calibration_and_limits and left-arm mapping (positive roll on left side raise)
+    l_s = (-0.2, 0.0, 0.0)
+    bi_pose = make_bilateral_world_landmarks(
+        r_s, (0.2, 0.0, -0.28), (0.2, 0.0, -0.54),
+        l_s, (-0.2 - 0.28 * np.sin(np.radians(60)), 0.28 * np.cos(np.radians(60)), -0.005),
+        (-0.2 - 0.54 * np.sin(np.radians(60)), 0.54 * np.cos(np.radians(60)), -0.005),
+    )
+    raw_bi = {**compute_raw_arm_angles(bi_pose), **compute_raw_left_arm_angles(bi_pose)}
+    bi_offsets = dict(DEFAULT_CALIBRATION_OFFSETS)
+    bi_offsets["right_shoulder_pitch_joint"] = -0.05
+    bi_offsets["left_shoulder_roll_joint"] = 0.05
+    calibrated_bi = apply_calibration_and_limits(raw_bi, jr, neutral_offsets=bi_offsets)
+    assert set(RIGHT_ARM_JOINTS + LEFT_ARM_JOINTS).issubset(calibrated_bi.keys())
+    assert abs(calibrated_bi["left_shoulder_roll_joint"] - (np.radians(60) - 0.05)) < 0.05
+
+    bi_mapped = map_pose_to_joints(bi_pose, jr)
+    assert abs(bi_mapped["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 0.05
+    assert abs(bi_mapped["left_shoulder_roll_joint"] - np.radians(60)) < 0.05
+
+    # 3. left_arm_targets=None must keep natural hanging left arm pose (not 0.0)
+    controller.reset_to_standing_pose()
+    right_only_targets = {
+        "right_shoulder_pitch_joint": -0.8,
+        "right_shoulder_roll_joint": 0.0,
+        "right_shoulder_yaw_joint": 0.0,
+        "right_elbow_joint": 1.1,
+        "right_wrist_roll_joint": 0.0,
+    }
+    for _ in range(750):
+        controller.step(right_only_targets)  # left_arm_targets=None
+    q_l_roll = float(d.qpos[controller.qpos_indices["left_shoulder_roll_joint"]])
+    q_l_elbow = float(d.qpos[controller.qpos_indices["left_elbow_joint"]])
+    assert abs(q_l_roll - DEFAULT_LEFT_ARM_STANDING["left_shoulder_roll_joint"]) < 0.05, (
+        f"Left shoulder roll drifted with left_arm_targets=None: {q_l_roll:.4f}"
+    )
+    assert abs(q_l_elbow - DEFAULT_LEFT_ARM_STANDING["left_elbow_joint"]) < 0.05, (
+        f"Left elbow drifted with left_arm_targets=None (must not be 0.0): {q_l_elbow:.4f}"
+    )
+
+    # Explicit left_arm_targets must still actively move left arm + both grippers
+    explicit_left = {
+        "left_shoulder_pitch_joint": -0.9,
+        "left_shoulder_roll_joint": 0.3,
+        "left_shoulder_yaw_joint": 0.0,
+        "left_elbow_joint": 0.8,
+        "left_wrist_roll_joint": 0.0,
+    }
+    steps_1_5s = int(round(1.5 / m.opt.timestep))
+    for _ in range(steps_1_5s):
+        controller.step(right_only_targets, explicit_left)
+    q_l_pitch = float(d.qpos[controller.qpos_indices["left_shoulder_pitch_joint"]])
+    q_l_roll_active = float(d.qpos[controller.qpos_indices["left_shoulder_roll_joint"]])
+    assert abs(q_l_pitch - (-0.9)) < 0.08, f"Left shoulder pitch failed to track: {q_l_pitch:.4f}"
+    assert abs(q_l_roll_active - 0.3) < 0.08, f"Left shoulder roll failed to track: {q_l_roll_active:.4f}"
+
+    # Close and open both grippers simultaneously
+    neutral_r = {n: 0.0 for n in RIGHT_ARM_JOINTS}
+    neutral_l = {n: 0.0 for n in LEFT_ARM_JOINTS}
+    controller.reset_to_standing_pose(right_arm_pose=neutral_r, left_arm_pose=neutral_l)
+
+    close_r = {**neutral_r, "right_dex1_finger_joint_1": GRIPPER_CLOSED_POS, "right_dex1_finger_joint_2": GRIPPER_CLOSED_POS}
+    close_l = {**neutral_l, "left_dex1_finger_joint_1": GRIPPER_CLOSED_POS, "left_dex1_finger_joint_2": GRIPPER_CLOSED_POS}
+    for _ in range(steps_1_5s):
+        controller.step(close_r, close_l)
+    q_l_f1 = float(d.qpos[controller.qpos_indices["left_dex1_finger_joint_1"]])
+    q_l_f2 = float(d.qpos[controller.qpos_indices["left_dex1_finger_joint_2"]])
+    q_r_f1 = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_1"]])
+    q_r_f2 = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_2"]])
+    assert q_l_f1 <= -0.015 and q_l_f2 <= -0.015, f"Left gripper failed to close: ({q_l_f1:.4f}, {q_l_f2:.4f})"
+    assert q_r_f1 <= -0.015 and q_r_f2 <= -0.015, f"Right gripper failed to close: ({q_r_f1:.4f}, {q_r_f2:.4f})"
+
+    open_r = {**neutral_r, "right_dex1_finger_joint_1": GRIPPER_OPEN_POS, "right_dex1_finger_joint_2": GRIPPER_OPEN_POS}
+    open_l = {**neutral_l, "left_dex1_finger_joint_1": GRIPPER_OPEN_POS, "left_dex1_finger_joint_2": GRIPPER_OPEN_POS}
+    for _ in range(steps_1_5s):
+        controller.step(open_r, open_l)
+    q_l_f1_open = float(d.qpos[controller.qpos_indices["left_dex1_finger_joint_1"]])
+    q_l_f2_open = float(d.qpos[controller.qpos_indices["left_dex1_finger_joint_2"]])
+    q_r_f1_open = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_1"]])
+    q_r_f2_open = float(d.qpos[controller.qpos_indices["right_dex1_finger_joint_2"]])
+    assert q_l_f1_open >= 0.02 and q_l_f2_open >= 0.02, f"Left gripper failed to open: ({q_l_f1_open:.4f}, {q_l_f2_open:.4f})"
+    assert q_r_f1_open >= 0.02 and q_r_f2_open >= 0.02, f"Right gripper failed to open: ({q_r_f1_open:.4f}, {q_r_f2_open:.4f})"
+
+    open_l["left_wrist_roll_joint"] = 0.5
+    for _ in range(steps_1_5s):
+        controller.step(open_r, open_l)
+    q_l_wrist = float(d.qpos[controller.qpos_indices["left_wrist_roll_joint"]])
+    assert abs(q_l_wrist - 0.5) < 0.05, f"Left wrist roll failed to reach 0.5 rad: {q_l_wrist:.4f}"
+
+    print(
+        f"  PASS: right-only calibration ok, left_arm_targets=None hold=(roll={q_l_roll:+.3f}, elbow={q_l_elbow:+.3f}), "
+        f"bilateral close/open ok"
+    )
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -392,7 +525,8 @@ def main():
     test_recording_and_replay(controller)
     test_error_handling()
     test_gripper_validation(controller)
-    print("\n=== ALL PART 1 & GRIPPER AUTOMATED VALIDATIONS PASSED ===")
+    test_bilateral_and_regressions(controller)
+    print("\n=== ALL PART 1 & BILATERAL AUTOMATED VALIDATIONS PASSED ===")
 
 
 if __name__ == "__main__":

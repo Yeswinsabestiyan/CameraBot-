@@ -39,30 +39,6 @@
   </asset>
 
   <worldbody>
-    <!-- Table: top at Z=0.80m, legs to floor -->
-    <body name="table" pos="0.25 0 0">
-      <geom name="table_top" type="box" size="0.5 0.4 0.02" pos="0 0 0.80" rgba="0.4 0.3 0.2 1" friction="2.0 0.5 0.1" solimp="0.9 0.95 0.001" solref="0.002 1"/>
-      <!-- Four legs -->
-      <geom name="table_leg_1" type="cylinder" size="0.04 0.38" pos="-0.46 -0.36 0.40" rgba="0.35 0.25 0.15 1"/>
-      <geom name="table_leg_2" type="cylinder" size="0.04 0.38" pos=" 0.46 -0.36 0.40" rgba="0.35 0.25 0.15 1"/>
-      <geom name="table_leg_3" type="cylinder" size="0.04 0.38" pos="-0.46  0.36 0.40" rgba="0.35 0.25 0.15 1"/>
-      <geom name="table_leg_4" type="cylinder" size="0.04 0.38" pos=" 0.46  0.36 0.40" rgba="0.35 0.25 0.15 1"/>
-    </body>
-
-    <!-- Cup: free-moving, box body with handle (stable flat bottom) -->
-    <!-- Redesigned for graspability: shorter (60mm), positioned at wrist reachable workspace -->
-    <!-- Cup bottom at Z=0.821 (1mm above table surface at Z=0.82) -->
-    <!-- Cup width in Y (finger direction): 48mm to match Dex1 ~49mm open gap -->
-    <!-- Position: X=0.23 (wrist X at pitch=-0.8, roll=-0.3), Y=-0.19 (wrist Y at roll=-0.3) -->
-    <body name="cup" pos="0.23 -0.19 0.821">
-      <freejoint name="cup_free"/>
-      <inertial pos="0 0 0.03" mass="0.3" diaginertia="0.0002 0.0002 0.0001"/>
-      <!-- Cup body: box 60x48x60mm (shorter for finger reach, flat bottom, narrow in Y for gripper) -->
-      <geom name="cup_body" type="box" size="0.03 0.024 0.03" pos="0 0 0.03" rgba="0.8 0.85 0.9 1" friction="2.0 0.5 0.1" solimp="0.9 0.95 0.001" solref="0.002 1"/>
-      <!-- Cup handle: small cylinder on the side (at +X, centered in Y) -->
-      <geom name="cup_handle" type="cylinder" size="0.006 0.02" pos="0.036 0 0.03" euler="0 1.5708 0" rgba="0.75 0.8 0.85 1" friction="2.0 0.5 0.1"/>
-    </body>
-
     <body name="pelvis" pos="0 0 0.793">
       <inertial pos="0 0 -0.07605" quat="1 0 -0.000399148 0" mass="3.813" diaginertia="0.010549 0.0093089 0.0079184"/>
       <!-- Fixed-base configuration for Part 1: pelvis fixed to world at standing height -->
@@ -181,11 +157,29 @@
                 <joint name="left_elbow_joint" pos="0 0 0" axis="0 1 0" range="-1.0472 2.0944" actuatorfrcrange="-25 25"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 0.7 1" mesh="left_elbow_link"/>
                 <geom type="mesh" rgba="0.7 0.7 0.7 1" mesh="left_elbow_link"/>
-                <body name="left_wrist_roll_rubber_hand" pos="0.1 0.00188791 -0.01">
-                  <inertial pos="0.107947 0.00163512 0.00202245" quat="0.494051 0.504265 0.48416 0.516933" mass="0.356929" diaginertia="0.00200292 0.0019426 0.000195232"/>
+                <!-- Dex1 gripper attached at left wrist roll position (replaces rubber hand, mirrors right side) -->
+                <body name="left_dex1_base_link" pos="0.1 0.00188791 -0.01">
+                  <inertial pos="0.043853 0.0001306 1.4003E-05" quat="1 0 0 0" mass="0.19138" diaginertia="7.4842E-05 5.861E-05 3.9364E-05"/>
                   <joint name="left_wrist_roll_joint" pos="0 0 0" axis="1 0 0" range="-1.97222 1.97222" actuatorfrcrange="-25 25"/>
-                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 0.7 1" mesh="left_wrist_roll_rubber_hand"/>
-                  <geom type="mesh" rgba="0.7 0.7 0.7 1" mesh="left_wrist_roll_rubber_hand"/>
+                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
+                  <geom type="mesh" contype="0" conaffinity="0" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
+                  <geom type="mesh" contype="1" conaffinity="1" group="0" rgba="0.79216 0.81961 0.93333 1" mesh="Dex1_base_link"/>
+                  <!-- Finger 1 (moves along -Y, outer finger on left side) -->
+                  <body name="left_dex1_finger_link_1" pos="0 0 0">
+                    <inertial pos="0.073453 0.011173 0.0086355" quat="1 0 0 0" mass="0.086783" diaginertia="2.5583E-05 1.4549E-05 3.6013E-05"/>
+                    <joint name="left_dex1_finger_joint_1" type="slide" pos="0 0 0" axis="0 -1 0" range="-0.02 0.0245" actuatorfrcrange="-20 20"/>
+                    <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.41176 0.41176 0.41176 1" mesh="Dex1_finger_link_1"/>
+                    <geom type="mesh" contype="0" conaffinity="0" rgba="0.41176 0.41176 0.41176 1" mesh="Dex1_finger_link_1"/>
+                    <geom type="mesh" contype="1" conaffinity="1" group="0" rgba="0.41176 0.41176 0.41176 1" mesh="dex1_col_1"/>
+                  </body>
+                  <!-- Finger 2 (moves along +Y, inner finger on left side) -->
+                  <body name="left_dex1_finger_link_2" pos="0 0 0">
+                    <inertial pos="0.073453 -0.011173 -0.0086355" quat="1 0 0 0" mass="0.086783" diaginertia="2.5583E-05 1.4549E-05 3.6013E-05"/>
+                    <joint name="left_dex1_finger_joint_2" type="slide" pos="0 0 0" axis="0 1 0" range="-0.02 0.0245" actuatorfrcrange="-20 20"/>
+                    <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.89804 0.91765 0.92941 1" mesh="Dex1_finger_link_2"/>
+                    <geom type="mesh" contype="0" conaffinity="0" rgba="0.89804 0.91765 0.92941 1" mesh="Dex1_finger_link_2"/>
+                    <geom type="mesh" contype="1" conaffinity="1" group="0" rgba="0.89804 0.91765 0.92941 1" mesh="dex1_col_2"/>
+                  </body>
                 </body>
               </body>
             </body>
@@ -270,6 +264,8 @@
     <!-- Dex1 gripper actuators -->
     <motor name="right_dex1_finger_joint_1" joint="right_dex1_finger_joint_1" ctrlrange="-20 20"/>
     <motor name="right_dex1_finger_joint_2" joint="right_dex1_finger_joint_2" ctrlrange="-20 20"/>
+    <motor name="left_dex1_finger_joint_1" joint="left_dex1_finger_joint_1" ctrlrange="-20 20"/>
+    <motor name="left_dex1_finger_joint_2" joint="left_dex1_finger_joint_2" ctrlrange="-20 20"/>
   </actuator>
 
   <sensor>
