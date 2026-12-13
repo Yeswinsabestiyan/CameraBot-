@@ -7,6 +7,7 @@ Exercises the actual production modules (g1_common, pose_to_mujoco.SessionRecord
   D. Calibration validation (auto-create config/, save/load, invalid JSON resilience)
   E. Recording & headless replay validation
 """
+import csv
 import os
 import sys
 import tempfile
@@ -22,10 +23,21 @@ if SCRIPTS_DIR not in sys.path:
 
 from g1_common import (  # noqa: E402
     DEFAULT_CALIBRATION_OFFSETS,
+    DEFAULT_HAND_CALIBRATION,
     DEFAULT_LEFT_ARM_STANDING,
     G1_NEUTRAL_RIGHT_ELBOW,
     GRIPPER_CLOSED_POS,
     GRIPPER_OPEN_POS,
+    HAND_WRIST,
+    HAND_THUMB_TIP,
+    HAND_INDEX_TIP,
+    HAND_MIDDLE_TIP,
+    HAND_RING_TIP,
+    HAND_PINKY_TIP,
+    HAND_INDEX_MCP,
+    HAND_MIDDLE_MCP,
+    HAND_RING_MCP,
+    HAND_PINKY_MCP,
     LEFT_ARM_JOINTS,
     LEFT_ELBOW,
     LEFT_GRIPPER_JOINTS,
@@ -40,6 +52,7 @@ from g1_common import (  # noqa: E402
     SAFE_STANDING_POSE,
     G1RobotController,
     apply_calibration_and_limits,
+    calculate_hand_closedness,
     check_bilateral_landmark_visibility,
     check_landmark_visibility,
     check_left_landmark_visibility,
@@ -47,12 +60,21 @@ from g1_common import (  # noqa: E402
     compute_calibration_offsets,
     compute_raw_arm_angles,
     compute_raw_left_arm_angles,
+    ensure_hand_landmarker_model,
     ensure_pose_landmarker_model,
     load_calibration,
+    load_hand_calibration,
+    map_closedness_to_gripper,
     map_pose_to_joints,
     save_calibration,
+    save_hand_calibration,
 )
-from pose_to_mujoco import BilateralPoseTracker, SessionRecorder, CSV_HEADER  # noqa: E402
+from pose_to_mujoco import (  # noqa: E402
+    BilateralPoseTracker,
+    HandTracker,
+    SessionRecorder,
+    CSV_HEADER,
+)
 from replay_session import load_recording, replay  # noqa: E402
 
 
@@ -901,6 +923,593 @@ def test_nan_inf_replay_regression(controller):
     print("  ALL NaN/INF REGRESSION TESTS PASSED")
 
 
+def make_hand_landmarks(open_hand=True):
+    """Create fake hand landmarks for testing."""
+    lms = []
+    if open_hand:
+        # Open hand: fingertips far from wrist
+        # Wrist
+        lms.append(FakeLandmark(0.5, 0.5, 0.0))
+        # Thumb CMC
+        lms.append(FakeLandmark(0.45, 0.48, 0.0))
+        # Thumb MCP
+        lms.append(FakeLandmark(0.42, 0.46, 0.0))
+        # Thumb IP
+        lms.append(FakeLandmark(0.40, 0.44, 0.0))
+        # Thumb tip
+        lms.append(FakeLandmark(0.37, 0.40, 0.0))
+        # Index MCP
+        lms.append(FakeLandmark(0.52, 0.42, 0.0))
+        # Index PIP
+        lms.append(FakeLandmark(0.54, 0.37, 0.0))
+        # Index DIP
+        lms.append(FakeLandmark(0.55, 0.33, 0.0))
+        # Index tip
+        lms.append(FakeLandmark(0.56, 0.28, 0.0))
+        # Middle MCP
+        lms.append(FakeLandmark(0.50, 0.42, 0.0))
+        # Middle PIP
+        lms.append(FakeLandmark(0.50, 0.36, 0.0))
+        # Middle DIP
+        lms.append(FakeLandmark(0.50, 0.31, 0.0))
+        # Middle tip
+        lms.append(FakeLandmark(0.50, 0.25, 0.0))
+        # Ring MCP
+        lms.append(FakeLandmark(0.48, 0.42, 0.0))
+        # Ring PIP
+        lms.append(FakeLandmark(0.47, 0.37, 0.0))
+        # Ring DIP
+        lms.append(FakeLandmark(0.46, 0.32, 0.0))
+        # Ring tip
+        lms.append(FakeLandmark(0.45, 0.27, 0.0))
+        # Pinky MCP
+        lms.append(FakeLandmark(0.46, 0.43, 0.0))
+        # Pinky PIP
+        lms.append(FakeLandmark(0.45, 0.39, 0.0))
+        # Pinky DIP
+        lms.append(FakeLandmark(0.44, 0.35, 0.0))
+        # Pinky tip
+        lms.append(FakeLandmark(0.43, 0.31, 0.0))
+    else:
+        # Closed fist: fingertips close to wrist
+        # Wrist
+        lms.append(FakeLandmark(0.5, 0.5, 0.0))
+        # Thumb CMC
+        lms.append(FakeLandmark(0.48, 0.49, 0.0))
+        # Thumb MCP
+        lms.append(FakeLandmark(0.47, 0.48, 0.0))
+        # Thumb IP
+        lms.append(FakeLandmark(0.475, 0.485, 0.0))
+        # Thumb tip
+        lms.append(FakeLandmark(0.48, 0.49, 0.0))
+        # Index MCP
+        lms.append(FakeLandmark(0.50, 0.45, 0.0))
+        # Index PIP
+        lms.append(FakeLandmark(0.50, 0.47, 0.0))
+        # Index DIP
+        lms.append(FakeLandmark(0.50, 0.485, 0.0))
+        # Index tip
+        lms.append(FakeLandmark(0.50, 0.495, 0.0))
+        # Middle MCP
+        lms.append(FakeLandmark(0.50, 0.46, 0.0))
+        # Middle PIP
+        lms.append(FakeLandmark(0.50, 0.48, 0.0))
+        # Middle DIP
+        lms.append(FakeLandmark(0.50, 0.49, 0.0))
+        # Middle tip
+        lms.append(FakeLandmark(0.50, 0.498, 0.0))
+        # Ring MCP
+        lms.append(FakeLandmark(0.50, 0.47, 0.0))
+        # Ring PIP
+        lms.append(FakeLandmark(0.50, 0.485, 0.0))
+        # Ring DIP
+        lms.append(FakeLandmark(0.50, 0.495, 0.0))
+        # Ring tip
+        lms.append(FakeLandmark(0.50, 0.497, 0.0))
+        # Pinky MCP
+        lms.append(FakeLandmark(0.51, 0.47, 0.0))
+        # Pinky PIP
+        lms.append(FakeLandmark(0.51, 0.485, 0.0))
+        # Pinky DIP
+        lms.append(FakeLandmark(0.51, 0.495, 0.0))
+        # Pinky tip
+        lms.append(FakeLandmark(0.51, 0.497, 0.0))
+    return lms
+
+
+def test_hand_closedness_calculation():
+    print("\n=== K. HAND CLOSEDNESS CALCULATION VALIDATION ===")
+    # Test open hand
+    open_lms = make_hand_landmarks(open_hand=True)
+    open_closedness = calculate_hand_closedness(open_lms)
+    assert open_closedness is not None, "Open hand closedness should not be None"
+    assert 0.0 <= open_closedness < 0.4, f"Open hand closedness too high: {open_closedness:.3f}"
+
+    # Test closed fist
+    closed_lms = make_hand_landmarks(open_hand=False)
+    closed_closedness = calculate_hand_closedness(closed_lms)
+    assert closed_closedness is not None, "Closed fist closedness should not be None"
+    assert 0.6 < closed_closedness <= 1.0, f"Closed fist closedness too low: {closed_closedness:.3f}"
+
+    # Verify clear separation
+    assert closed_closedness - open_closedness > 0.3, "Insufficient separation between open and closed"
+
+    # Test None input
+    assert calculate_hand_closedness(None) is None
+    assert calculate_hand_closedness([]) is None
+    assert calculate_hand_closedness([FakeLandmark(0,0,0) for _ in range(10)]) is None
+
+    print(f"  PASS: open_closedness={open_closedness:.3f}, closed_closedness={closed_closedness:.3f}, separation={closed_closedness-open_closedness:.3f}")
+
+
+def test_closedness_to_gripper_mapping():
+    print("\n=== L. CLOSEDNESS TO GRIPPER MAPPING VALIDATION ===")
+    open_cal = 0.15
+    fist_cal = 0.85
+
+    # At open calibration -> fully open
+    pos = map_closedness_to_gripper(open_cal, open_cal, fist_cal)
+    assert abs(pos - GRIPPER_OPEN_POS) < 0.001, f"Open cal should map to open: {pos:.5f}"
+
+    # At fist calibration -> fully closed
+    pos = map_closedness_to_gripper(fist_cal, open_cal, fist_cal)
+    assert abs(pos - GRIPPER_CLOSED_POS) < 0.001, f"Fist cal should map to closed: {pos:.5f}"
+
+    # At midpoint -> halfway
+    pos = map_closedness_to_gripper((open_cal + fist_cal) / 2, open_cal, fist_cal)
+    expected = (GRIPPER_OPEN_POS + GRIPPER_CLOSED_POS) / 2
+    assert abs(pos - expected) < 0.001, f"Midpoint should map to halfway: {pos:.5f} vs {expected:.5f}"
+
+    # Below open -> clamped to open
+    pos = map_closedness_to_gripper(0.0, open_cal, fist_cal)
+    assert pos == GRIPPER_OPEN_POS
+
+    # Above fist -> clamped to closed
+    pos = map_closedness_to_gripper(1.0, open_cal, fist_cal)
+    assert abs(pos - GRIPPER_CLOSED_POS) < 1e-9, f"Above fist should map to closed: {pos:.10f}"
+
+    # Invalid calibration (fist <= open) -> defaults to open
+    pos = map_closedness_to_gripper(0.5, 0.5, 0.5)
+    assert pos == GRIPPER_OPEN_POS
+
+    print("  PASS: Calibration mapping correct, clamping works, invalid calibration handled")
+
+
+def test_hand_tracker_basic():
+    print("\n=== M. HAND TRACKER BASIC FUNCTIONALITY ===")
+    tracker = HandTracker("Right", DEFAULT_HAND_CALIBRATION["right_open"], DEFAULT_HAND_CALIBRATION["right_fist"])
+
+    # Initial state: open
+    assert tracker.tracking_active is False
+    assert tracker.smoothed_closedness == 0.0
+    assert tracker.smoothed_gripper_pos == GRIPPER_OPEN_POS
+
+    # Update with open hand landmarks
+    open_lms = make_hand_landmarks(open_hand=True)
+    now = time.perf_counter()
+    result = tracker.update(open_lms, None, now)
+    assert result is True
+    assert tracker.tracking_active is True
+    assert tracker.smoothed_closedness < 0.4
+    assert tracker.smoothed_gripper_pos > 0.02
+
+    # Update multiple times with closed hand landmarks to let EMA converge
+    closed_lms = make_hand_landmarks(open_hand=False)
+    for i in range(25):
+        now = time.perf_counter() + i * 0.03
+        result = tracker.update(closed_lms, None, now)
+        assert result is True
+
+    # After convergence, closedness should be high
+    assert tracker.smoothed_closedness > 0.6
+    assert tracker.smoothed_gripper_pos < -0.015
+
+    # Get gripper targets
+    targets = tracker.get_gripper_targets(RIGHT_GRIPPER_JOINTS)
+    assert len(targets) == 2
+    assert all(abs(v - tracker.smoothed_gripper_pos) < 1e-6 for v in targets.values())
+
+    print("  PASS: Hand tracker state transitions, smoothing, and gripper target generation work")
+
+
+def test_hand_tracker_hold_on_loss():
+    print("\n=== N. HAND TRACKER HOLD ON LOSS ===")
+    tracker = HandTracker("Right", DEFAULT_HAND_CALIBRATION["right_open"], DEFAULT_HAND_CALIBRATION["right_fist"])
+    now = time.perf_counter()
+
+    # Start with closed fist (converge first)
+    closed_lms = make_hand_landmarks(open_hand=False)
+    for i in range(25):
+        tracker.update(closed_lms, None, now + i * 0.03)
+    closed_pos = tracker.smoothed_gripper_pos
+    assert closed_pos < -0.015
+
+    # Simulate hand loss (no landmarks for >0.5s)
+    # Last valid was at now + 0.72, so wait until now + 1.3 (>0.5s after last valid)
+    for i in range(5):
+        tracker.update(None, None, now + 0.72 + 0.1 * (i + 1))
+    # Should still hold position (not yet timed out at 0.1-0.5s after)
+    assert tracker.tracking_active is True
+
+    # Wait for timeout
+    tracker.update(None, None, now + 1.3)  # >0.5s after last valid (now + 0.72)
+    assert tracker.tracking_active is False
+    assert tracker.was_tracking_lost is True
+    # Position should be held
+    assert abs(tracker.smoothed_gripper_pos - closed_pos) < 0.01
+
+    # Resume with open hand (converge)
+    open_lms = make_hand_landmarks(open_hand=True)
+    for i in range(15):
+        tracker.update(open_lms, None, now + 1.5 + i * 0.03)
+    assert tracker.tracking_active is True
+    assert tracker.was_tracking_lost is False
+    assert tracker.smoothed_closedness < 0.4
+
+    print("  PASS: Hold on loss and smooth resume work correctly")
+
+
+def test_hand_tracker_every_second_frame():
+    print("\n=== O. HAND TRACKER EVERY-SECOND-FRAME OPTIMIZATION ===")
+    tracker = HandTracker("Right", DEFAULT_HAND_CALIBRATION["right_open"], DEFAULT_HAND_CALIBRATION["right_fist"])
+    now = time.perf_counter()
+
+    closed_lms = make_hand_landmarks(open_hand=False)
+
+    # Process first frame
+    tracker.update(closed_lms, None, now, process_this_frame=True)
+    pos_after_frame1 = tracker.smoothed_gripper_pos
+
+    # Skip frame (process_this_frame=False) - should keep last values
+    tracker.update(closed_lms, None, now + 0.03, process_this_frame=False)
+    assert tracker.smoothed_gripper_pos == pos_after_frame1
+    assert tracker.tracking_active is True
+
+    # Process next frame
+    tracker.update(closed_lms, None, now + 0.06, process_this_frame=True)
+    # Should continue from previous state
+    assert tracker.tracking_active is True
+
+    print("  PASS: Every-second-frame optimization preserves state correctly")
+
+
+def test_hand_calibration_io():
+    print("\n=== P. HAND CALIBRATION SAVE/LOAD VALIDATION ===")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cal_path = os.path.join(tmpdir, "hand_cal.json")
+
+        # Save custom calibration
+        custom_cal = {
+            "right_open": 0.10,
+            "right_fist": 0.90,
+            "left_open": 0.12,
+            "left_fist": 0.88,
+        }
+        assert save_hand_calibration(custom_cal, calibration_file=cal_path)
+        assert os.path.exists(cal_path)
+
+        # Load and verify
+        loaded = load_hand_calibration(calibration_file=cal_path)
+        assert abs(loaded["right_open"] - 0.10) < 1e-6
+        assert abs(loaded["right_fist"] - 0.90) < 1e-6
+        assert abs(loaded["left_open"] - 0.12) < 1e-6
+        assert abs(loaded["left_fist"] - 0.88) < 1e-6
+
+        # Invalid JSON resilience
+        bad_path = os.path.join(tmpdir, "bad_hand.json")
+        with open(bad_path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        fallback = load_hand_calibration(calibration_file=bad_path)
+        assert fallback == DEFAULT_HAND_CALIBRATION
+
+        # Non-finite JSON resilience
+        nan_path = os.path.join(tmpdir, "nan_hand.json")
+        with open(nan_path, "w", encoding="utf-8") as f:
+            f.write('{"right_open": "nan"}')
+        fallback2 = load_hand_calibration(calibration_file=nan_path)
+        assert fallback2 == DEFAULT_HAND_CALIBRATION
+
+        print("  PASS: Hand calibration save/load roundtrip and invalid JSON resilience")
+
+
+def test_hand_landmarker_model_availability():
+    print("\n=== Q. HAND LANDMARKER MODEL VALIDATION ===")
+    model_path = ensure_hand_landmarker_model()
+    assert os.path.exists(model_path), f"Hand landmarker model not found at {model_path}"
+    assert os.path.getsize(model_path) > 1000000, f"Hand model file too small: {os.path.getsize(model_path)} bytes"
+    print(f"  PASS: Hand landmarker model available at {model_path} ({os.path.getsize(model_path)} bytes)")
+
+
+def test_hand_tracker_calibration_update():
+    """Test R: HandTracker.update_calibration() method and independent per-hand calibration."""
+    print("\n=== R. HAND TRACKER CALIBRATION UPDATE ===")
+    tracker = HandTracker("Right", 0.15, 0.85)
+
+    # Initial calibration
+    assert tracker.open_cal == 0.15
+    assert tracker.fist_cal == 0.85
+
+    # Update calibration
+    tracker.update_calibration(0.10, 0.90)
+    assert tracker.open_cal == 0.10
+    assert tracker.fist_cal == 0.90
+
+    # Test that mapping uses new calibration
+    pos = tracker.smoothed_gripper_pos  # Should be open pos initially
+    assert pos == GRIPPER_OPEN_POS
+
+    # Simulate closedness at new open calibration
+    tracker.smoothed_closedness = 0.10
+    target = map_closedness_to_gripper(tracker.smoothed_closedness, tracker.open_cal, tracker.fist_cal)
+    assert abs(target - GRIPPER_OPEN_POS) < 0.001
+
+    # Simulate closedness at new fist calibration
+    tracker.smoothed_closedness = 0.90
+    target = map_closedness_to_gripper(tracker.smoothed_closedness, tracker.open_cal, tracker.fist_cal)
+    assert abs(target - GRIPPER_CLOSED_POS) < 0.001
+
+    # Test independent left/right trackers
+    right_tracker = HandTracker("Right", 0.12, 0.88)
+    left_tracker = HandTracker("Left", 0.18, 0.82)
+    assert right_tracker.open_cal != left_tracker.open_cal
+    assert right_tracker.fist_cal != left_tracker.fist_cal
+
+    right_tracker.update_calibration(0.05, 0.95)
+    assert right_tracker.open_cal == 0.05
+    assert left_tracker.open_cal == 0.18  # Unchanged
+
+    print("  PASS: HandTracker calibration update and independent per-hand calibration work")
+
+
+def test_gripper_control_with_independent_calibration():
+    """Test S: Gripper control with independent per-hand calibration mapping."""
+    print("\n=== S. GRIPPER CONTROL WITH INDEPENDENT CALIBRATION ===")
+
+    # Right hand: tight calibration range
+    right_open, right_fist = 0.20, 0.80
+    # Left hand: wide calibration range
+    left_open, left_fist = 0.10, 0.90
+
+    # Same raw closedness (0.5) should map to different gripper positions
+    right_pos = map_closedness_to_gripper(0.5, right_open, right_fist)
+    left_pos = map_closedness_to_gripper(0.5, left_open, left_fist)
+
+    # Right: 0.5 is midpoint of [0.20, 0.80] -> halfway
+    right_expected = (GRIPPER_OPEN_POS + GRIPPER_CLOSED_POS) / 2
+    assert abs(right_pos - right_expected) < 0.001
+
+    # Left: 0.5 is at 0.4/0.8 = 0.5 of range -> also halfway
+    left_expected = (GRIPPER_OPEN_POS + GRIPPER_CLOSED_POS) / 2
+    assert abs(left_pos - left_expected) < 0.001
+
+    # Test different raw closedness values
+    # At raw=0.3: Right is (0.3-0.2)/0.6 = 0.167, Left is (0.3-0.1)/0.8 = 0.25
+    right_pos = map_closedness_to_gripper(0.3, right_open, right_fist)
+    left_pos = map_closedness_to_gripper(0.3, left_open, left_fist)
+    right_norm = (0.3 - right_open) / (right_fist - right_open)
+    left_norm = (0.3 - left_open) / (left_fist - left_open)
+    assert left_norm > right_norm  # Left should be more closed for same raw value
+    assert left_pos < right_pos  # More closed = more negative position
+
+    # Test HandTracker with different calibrations
+    right_tracker = HandTracker("Right", right_open, right_fist)
+    left_tracker = HandTracker("Left", left_open, left_fist)
+
+    # Simulate both at same smoothed_closedness
+    right_tracker.smoothed_closedness = 0.5
+    left_tracker.smoothed_closedness = 0.5
+
+    right_gripper = right_tracker.get_gripper_targets(RIGHT_GRIPPER_JOINTS)
+    left_gripper = left_tracker.get_gripper_targets(LEFT_GRIPPER_JOINTS)
+
+    # Both should produce valid targets
+    assert len(right_gripper) == 2
+    assert len(left_gripper) == 2
+    assert all(np.isfinite(v) for v in right_gripper.values())
+    assert all(np.isfinite(v) for v in left_gripper.values())
+
+    print("  PASS: Independent per-hand calibration produces correct gripper mapping")
+
+
+def test_hand_tracker_calibration_capture_simulation():
+    """Test T: Simulate O/F key calibration capture flow."""
+    print("\n=== T. HAND TRACKER CALIBRATION CAPTURE SIMULATION ===")
+    tracker = HandTracker("Right", 0.15, 0.85)
+
+    # Simulate: user shows open hand, presses 'O'
+    open_lms = make_hand_landmarks(open_hand=True)
+    now = time.perf_counter()
+    for i in range(10):
+        tracker.update(open_lms, None, now + i * 0.03)
+
+    # Capture current closedness as open calibration
+    captured_open = tracker.last_closedness
+    assert captured_open is not None
+    assert 0.0 <= captured_open < 0.4  # Should be low for open hand
+    tracker.open_cal = captured_open
+
+    # Simulate: user shows fist, presses 'F'
+    closed_lms = make_hand_landmarks(open_hand=False)
+    for i in range(10):
+        tracker.update(closed_lms, None, now + 0.5 + i * 0.03)
+
+    captured_fist = tracker.last_closedness
+    assert captured_fist is not None
+    assert 0.6 < captured_fist <= 1.0  # Should be high for fist
+    tracker.fist_cal = captured_fist
+
+    # Verify calibration separation
+    assert tracker.fist_cal - tracker.open_cal > 0.3
+
+    # Test that mapping works with captured values
+    tracker.smoothed_closedness = tracker.open_cal
+    pos = map_closedness_to_gripper(tracker.smoothed_closedness, tracker.open_cal, tracker.fist_cal)
+    assert abs(pos - GRIPPER_OPEN_POS) < 0.001
+
+    tracker.smoothed_closedness = tracker.fist_cal
+    pos = map_closedness_to_gripper(tracker.smoothed_closedness, tracker.open_cal, tracker.fist_cal)
+    assert abs(pos - GRIPPER_CLOSED_POS) < 0.001
+
+    print(f"  PASS: Calibration capture simulation works (open={tracker.open_cal:.3f}, fist={tracker.fist_cal:.3f})")
+
+
+def test_csv_recording_with_calibration_data():
+    """Test U: CSV recording includes hand calibration values."""
+    print("\n=== U. CSV RECORDING WITH CALIBRATION DATA ===")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = SessionRecorder(recordings_dir=tmpdir)
+        csv_path = rec.start()
+
+        # Create test data with calibration values
+        r_s = (0.2, 0.0, 0.0)
+        lm = make_world_landmarks(r_s, (0.2, 0.0, -0.28), (0.2, 0.0, -0.54))
+        raw_right = compute_raw_arm_angles(lm)
+        raw_left = compute_raw_left_arm_angles(lm)
+
+        from g1_common import G1RobotController
+        controller = G1RobotController()
+        targets = map_pose_to_joints(lm, controller.joint_ranges)
+        tgt_right = {k: v for k, v in targets.items() if k.startswith("right_")}
+        tgt_left = {k: v for k, v in targets.items() if k.startswith("left_")}
+
+        # Log frame with calibration data
+        rec.log_frame(
+            lm, raw_right, raw_left, tgt_right, tgt_left,
+            tracking_right_valid=True, tracking_left_valid=True,
+            right_gripper_targets={"right_dex1_finger_joint_1": 0.0, "right_dex1_finger_joint_2": 0.0},
+            left_gripper_targets={"left_dex1_finger_joint_1": 0.0, "left_dex1_finger_joint_2": 0.0},
+            right_closedness=0.3, left_closedness=0.4,
+            right_hand_detected=True, left_hand_detected=True,
+            right_open_cal=0.12, right_fist_cal=0.88,
+            left_open_cal=0.15, left_fist_cal=0.85,
+        )
+
+        # Log second frame without calibration (should use last valid)
+        rec.log_frame(
+            lm, raw_right, raw_left, tgt_right, tgt_left,
+            tracking_right_valid=True, tracking_left_valid=True,
+            right_gripper_targets={"right_dex1_finger_joint_1": 0.01, "right_dex1_finger_joint_2": 0.01},
+            left_gripper_targets={"left_dex1_finger_joint_1": 0.01, "left_dex1_finger_joint_2": 0.01},
+            right_closedness=0.5, left_closedness=0.6,
+            right_hand_detected=True, left_hand_detected=True,
+        )
+
+        rec.stop()
+
+        # Load and verify CSV has calibration columns
+        import csv
+        with open(csv_path, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            header = next(reader)
+            rows = list(reader)
+
+        # Check header has calibration columns
+        assert "right_hand_open_cal" in header
+        assert "right_hand_fist_cal" in header
+        assert "left_hand_open_cal" in header
+        assert "left_hand_fist_cal" in header
+
+        # Check row 0 has calibration values
+        row0 = rows[0]
+        # Find column indices
+        r_open_idx = header.index("right_hand_open_cal")
+        r_fist_idx = header.index("right_hand_fist_cal")
+        l_open_idx = header.index("left_hand_open_cal")
+        l_fist_idx = header.index("left_hand_fist_cal")
+
+        assert abs(float(row0[r_open_idx]) - 0.12) < 0.001
+        assert abs(float(row0[r_fist_idx]) - 0.88) < 0.001
+        assert abs(float(row0[l_open_idx]) - 0.15) < 0.001
+        assert abs(float(row0[l_fist_idx]) - 0.85) < 0.001
+
+        # Check row 1 has same calibration values (held from last valid)
+        row1 = rows[1]
+        assert abs(float(row1[r_open_idx]) - 0.12) < 0.001
+        assert abs(float(row1[r_fist_idx]) - 0.88) < 0.001
+        assert abs(float(row1[l_open_idx]) - 0.15) < 0.001
+        assert abs(float(row1[l_fist_idx]) - 0.85) < 0.001
+
+        # Verify replay works with new format
+        from replay_session import replay
+        replay(csv_path, speed=1.0, headless=True, settle_sec=0.5)
+
+        print("  PASS: CSV recording includes calibration data and replay works")
+
+
+def test_replay_with_new_csv_format():
+    """Test V: Replay session with enhanced CSV format including hand calibration."""
+    print("\n=== V. REPLAY WITH ENHANCED CSV FORMAT ===")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        csv_path = os.path.join(tmpdir, "test_enhanced.csv")
+
+        # Write CSV with full enhanced header including calibration columns
+        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            # Use the current CSV_HEADER from pose_to_mujoco
+            from pose_to_mujoco import CSV_HEADER
+            writer.writerow(CSV_HEADER)
+
+            # Frame 0: both tracking, with calibration
+            writer.writerow([
+                "0.000000",
+                # Right landmarks (12)
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                # Left landmarks (12)
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                # Right targets (5)
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                # Left targets (5)
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                # Right gripper (2)
+                "0.0245", "0.0245",
+                # Left gripper (2)
+                "0.0245", "0.0245",
+                # Hand closedness (2)
+                "0.1", "0.2",
+                # Hand calibration (4)
+                "0.12", "0.88", "0.15", "0.85",
+                # Hand detected (2)
+                "DETECTED", "DETECTED",
+                # Tracking status (2)
+                "TRACKING", "TRACKING",
+            ])
+            # Frame 1: calibration changed
+            writer.writerow([
+                "0.033333",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.01", "0.01", "0.01", "0.01",
+                "0.3", "0.4",
+                "0.10", "0.90", "0.12", "0.88",  # Updated calibration
+                "DETECTED", "DETECTED",
+                "TRACKING", "TRACKING",
+            ])
+
+        # Verify load_recording works
+        frames = load_recording(csv_path)
+        assert len(frames) == 2
+
+        # Check calibration data is loaded
+        assert frames[0]["right_hand_open_cal"] == 0.12
+        assert frames[0]["right_hand_fist_cal"] == 0.88
+        assert frames[0]["left_hand_open_cal"] == 0.15
+        assert frames[0]["left_hand_fist_cal"] == 0.85
+        assert frames[1]["right_hand_open_cal"] == 0.10
+        assert frames[1]["right_hand_fist_cal"] == 0.90
+
+        # Verify replay works
+        from replay_session import replay
+        replay(csv_path, speed=1.0, headless=True, settle_sec=0.5)
+
+        print("  PASS: Replay works with enhanced CSV format including calibration data")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -912,7 +1521,20 @@ def main():
     test_bilateral_and_regressions(controller)
     test_independent_arm_visibility_and_tracking(controller)
     test_nan_inf_replay_regression(controller)
-    print("\n=== ALL PART 1 & BILATERAL AUTOMATED VALIDATIONS PASSED ===")
+    test_hand_closedness_calculation()
+    test_closedness_to_gripper_mapping()
+    test_hand_tracker_basic()
+    test_hand_tracker_hold_on_loss()
+    test_hand_tracker_every_second_frame()
+    test_hand_calibration_io()
+    test_hand_landmarker_model_availability()
+    # Stage 2.2 tests
+    test_hand_tracker_calibration_update()
+    test_gripper_control_with_independent_calibration()
+    test_hand_tracker_calibration_capture_simulation()
+    test_csv_recording_with_calibration_data()
+    test_replay_with_new_csv_format()
+    print("\n=== ALL PART 1, BILATERAL & HAND DETECTION + STAGE 2.2 AUTOMATED VALIDATIONS PASSED ===")
 
 
 if __name__ == "__main__":

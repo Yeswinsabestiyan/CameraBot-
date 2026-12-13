@@ -147,6 +147,11 @@ def load_recording(csv_path):
                 "left_targets": left_targets,
                 "tracking_right": tracking_right,
                 "tracking_left": tracking_left,
+                # Hand calibration data (Part 2 enhanced format)
+                "right_hand_open_cal": _safe_float(row.get("right_hand_open_cal")),
+                "right_hand_fist_cal": _safe_float(row.get("right_hand_fist_cal")),
+                "left_hand_open_cal": _safe_float(row.get("left_hand_open_cal")),
+                "left_hand_fist_cal": _safe_float(row.get("left_hand_fist_cal")),
             })
 
     if not frames:

@@ -393,6 +393,9 @@ def map_closedness_to_gripper(closedness, open_cal, fist_cal):
 
     Uses calibration values: open_cal = closedness at open hand, fist_cal = closedness at fist.
     Returns position in [GRIPPER_CLOSED_POS, GRIPPER_OPEN_POS].
+
+    Low closedness (open hand) -> GRIPPER_OPEN_POS (positive)
+    High closedness (fist) -> GRIPPER_CLOSED_POS (negative)
     """
     if closedness is None or open_cal is None or fist_cal is None:
         return GRIPPER_OPEN_POS
@@ -405,8 +408,8 @@ def map_closedness_to_gripper(closedness, open_cal, fist_cal):
     norm_closedness = (closedness - open_cal) / (fist_cal - open_cal)
     norm_closedness = float(np.clip(norm_closedness, 0.0, 1.0))
 
-    # Map to gripper range (closed = negative, open = positive)
-    return float(GRIPPER_CLOSED_POS + norm_closedness * (GRIPPER_OPEN_POS - GRIPPER_CLOSED_POS))
+    # Map to gripper range: norm_closedness=0 -> OPEN, norm_closedness=1 -> CLOSED
+    return float(GRIPPER_OPEN_POS + norm_closedness * (GRIPPER_CLOSED_POS - GRIPPER_OPEN_POS))
 
 
 def load_hand_calibration(calibration_file=HAND_CALIBRATION_FILE):
