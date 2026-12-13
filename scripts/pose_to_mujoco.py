@@ -32,11 +32,7 @@ from mediapipe.tasks.python.vision import (
 
 # MediaPipe Hand Landmark indices
 HAND_WRIST = 0
-# Hand landmark connections constant
 HAND_CONNECTIONS = HandLandmarksConnections.HAND_CONNECTIONS
-
-# MediaPipe Hand Landmark indices
-HAND_WRIST = 0
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -166,6 +162,10 @@ class SessionRecorder:
             self._last_valid_left_gripper = None
             self._last_valid_right_closedness = None
             self._last_valid_left_closedness = None
+            self._last_valid_right_open_cal = None
+            self._last_valid_right_fist_cal = None
+            self._last_valid_left_open_cal = None
+            self._last_valid_left_fist_cal = None
             print(f"\n[REC] Recording started: {self.file_path}")
             return self.file_path
 
@@ -631,6 +631,14 @@ def main(record_on_start=False):
         with hud_lock:
             hud_state["recording"] = recorder.is_recording
 
+    def request_hand_calibration(mode):
+        flag_suffix = "capture_open" if mode == "open" else "capture_fist"
+        with hud_lock:
+            if hud_state.get("r_hand_detected", False):
+                hud_state[f"r_{flag_suffix}"] = True
+            if hud_state.get("l_hand_detected", False):
+                hud_state[f"l_{flag_suffix}"] = True
+
     def vision_thread():
         nonlocal running
         cap = None
@@ -678,7 +686,6 @@ def main(record_on_start=False):
             prev_t = start_t
             last_ts_ms = -1
             fps = 0.0
-            frame_counter = 0  # For every-second-frame hand detection optimization
 
             while running:
                 ret, frame = cap.read()
@@ -767,11 +774,12 @@ def main(record_on_start=False):
                         elif left_dist < right_dist and left_dist < 150:
                             left_hand_landmarks = hand_landmarks
                             left_hand_detected = True
-                        # Fallback: use MediaPipe handedness classification
-                        elif hand_label == "Right" and right_dist < 200:
+                        # Fallback: frame is horizontally mirrored (cv2.flip(frame, 1)),
+                        # so MediaPipe "Left" corresponds to user's right hand and vice versa.
+                        elif hand_label == "Left" and right_dist < 200:
                             right_hand_landmarks = hand_landmarks
                             right_hand_detected = True
-                        elif hand_label == "Left" and left_dist < 200:
+                        elif hand_label == "Right" and left_dist < 200:
                             left_hand_landmarks = hand_landmarks
                             left_hand_detected = True
 
@@ -864,8 +872,6 @@ def main(record_on_start=False):
                     l_tracking = hud_state["l_tracking_valid"]
                     r_hand_detected = hud_state.get("r_hand_detected", False)
                     l_hand_detected = hud_state.get("l_hand_detected", False)
-                    r_closedness = hud_state.get("r_closedness", 0.0)
-                    l_closedness = hud_state.get("l_closedness", 0.0)
                     r_raw_closedness = hud_state.get("r_raw_closedness", 0.0)
                     l_raw_closedness = hud_state.get("l_raw_closedness", 0.0)
                     r_norm_closedness = hud_state.get("r_norm_closedness", 0.0)
@@ -1009,19 +1015,9 @@ def main(record_on_start=False):
                 elif key in (ord("r"), ord("R")):
                     toggle_recording()
                 elif key in (ord("o"), ord("O")):
-                    # Capture open hand calibration for detected hand(s)
-                    with hud_lock:
-                        if hud_state.get("r_hand_detected", False):
-                            hud_state["r_capture_open"] = True
-                        if hud_state.get("l_hand_detected", False):
-                            hud_state["l_capture_open"] = True
+                    request_hand_calibration("open")
                 elif key in (ord("f"), ord("F")):
-                    # Capture fist hand calibration for detected hand(s)
-                    with hud_lock:
-                        if hud_state.get("r_hand_detected", False):
-                            hud_state["r_capture_fist"] = True
-                        if hud_state.get("l_hand_detected", False):
-                            hud_state["l_capture_fist"] = True
+                    request_hand_calibration("fist")
         except Exception as exc:
             print(f"\nError in webcam/MediaPipe vision pipeline: {exc}")
             running = False
@@ -1044,19 +1040,9 @@ def main(record_on_start=False):
         elif key == 82:  # R
             toggle_recording()
         elif key in (79, 111):  # O / o
-            # Capture open hand calibration for detected hand(s)
-            with hud_lock:
-                if hud_state.get("r_hand_detected", False):
-                    hud_state["r_capture_open"] = True
-                if hud_state.get("l_hand_detected", False):
-                    hud_state["l_capture_open"] = True
+            request_hand_calibration("open")
         elif key in (70, 102):  # F / f
-            # Capture fist hand calibration for detected hand(s)
-            with hud_lock:
-                if hud_state.get("r_hand_detected", False):
-                    hud_state["r_capture_fist"] = True
-                if hud_state.get("l_hand_detected", False):
-                    hud_state["l_capture_fist"] = True
+            request_hand_calibration("fist")
 
     print("\n=== POSE-TO-MUJOCO CONTROL STARTED (PART 2 - BILATERAL) ===")
     print("Controls:")
@@ -1129,17 +1115,14 @@ def main(record_on_start=False):
 
                 # Update hand trackers
                 # Only process hand landmarks if corresponding arm is being tracked (has valid pose wrist)
-                right_hand_updated = False
-                left_hand_updated = False
-
                 if right_hand_detected and right_hand_landmarks is not None and valid_right:
                     # Get right wrist position from world landmarks for matching
                     right_wrist_pos = get_landmark_3d(world_landmarks, RIGHT_WRIST) if world_landmarks is not None else None
-                    right_hand_updated = right_hand_tracker.update(right_hand_landmarks, right_wrist_pos, now)
+                    right_hand_tracker.update(right_hand_landmarks, right_wrist_pos, now)
 
                 if left_hand_detected and left_hand_landmarks is not None and valid_left:
                     left_wrist_pos = get_landmark_3d(world_landmarks, LEFT_WRIST) if world_landmarks is not None else None
-                    left_hand_updated = left_hand_tracker.update(left_hand_landmarks, left_wrist_pos, now)
+                    left_hand_tracker.update(left_hand_landmarks, left_wrist_pos, now)
 
                 # Handle hand tracking timeout (hold last position if lost)
                 if not right_hand_detected:
@@ -1147,28 +1130,41 @@ def main(record_on_start=False):
                 if not left_hand_detected:
                     left_hand_tracker.update(None, None, now, process_this_frame=True)
 
-                # Handle hand calibration capture (O/F keys)
+                # Handle hand calibration capture (O/F keys) and persist to disk
+                hand_cal_changed = False
                 with hud_lock:
                     if hud_state.get("r_capture_open", False):
                         if right_hand_detected and right_hand_tracker.last_closedness is not None:
                             right_hand_tracker.open_cal = right_hand_tracker.last_closedness
+                            hand_cal_changed = True
                             print(f"\n[HAND CAL] Right hand OPEN calibrated: {right_hand_tracker.open_cal:.3f}")
                         hud_state["r_capture_open"] = False
                     if hud_state.get("r_capture_fist", False):
                         if right_hand_detected and right_hand_tracker.last_closedness is not None:
                             right_hand_tracker.fist_cal = right_hand_tracker.last_closedness
+                            hand_cal_changed = True
                             print(f"\n[HAND CAL] Right hand FIST calibrated: {right_hand_tracker.fist_cal:.3f}")
                         hud_state["r_capture_fist"] = False
                     if hud_state.get("l_capture_open", False):
                         if left_hand_detected and left_hand_tracker.last_closedness is not None:
                             left_hand_tracker.open_cal = left_hand_tracker.last_closedness
+                            hand_cal_changed = True
                             print(f"\n[HAND CAL] Left hand OPEN calibrated: {left_hand_tracker.open_cal:.3f}")
                         hud_state["l_capture_open"] = False
                     if hud_state.get("l_capture_fist", False):
                         if left_hand_detected and left_hand_tracker.last_closedness is not None:
                             left_hand_tracker.fist_cal = left_hand_tracker.last_closedness
+                            hand_cal_changed = True
                             print(f"\n[HAND CAL] Left hand FIST calibrated: {left_hand_tracker.fist_cal:.3f}")
                         hud_state["l_capture_fist"] = False
+
+                if hand_cal_changed:
+                    save_hand_calibration({
+                        "right_open": right_hand_tracker.open_cal,
+                        "right_fist": right_hand_tracker.fist_cal,
+                        "left_open": left_hand_tracker.open_cal,
+                        "left_fist": left_hand_tracker.fist_cal,
+                    })
 
                 with hud_lock:
                     hud_state["r_tracking_valid"] = tracker.right.tracking_active

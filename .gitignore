@@ -13,6 +13,7 @@ ENV/
 
 # Generated logs, temporary files, and recorded sessions
 *.log
+MUJOCO_LOG.TXT
 *.tmp
 *.bak
 recordings/

@@ -6,7 +6,7 @@ Real-time webcam-to-MuJoCo bilateral arm teleoperation for the Unitree G1 23-DOF
 
 ## 1. Project Overview
 
-CameraBot tracks **both arms simultaneously** using a standard laptop/USB webcam and mirrors shoulder pitch, shoulder roll, and elbow motion onto a fixed-base Unitree G1 robot in MuJoCo. Both the right and left wrists are equipped with Unitree **Dex1 two-finger parallel grippers** (currently keyboard-controlled).
+CameraBot tracks **both arms and both hands simultaneously** using a standard laptop/USB webcam and mirrors shoulder pitch, shoulder roll, elbow motion, and hand open/fist grip onto a fixed-base Unitree G1 robot in MuJoCo. Both the right and left wrists are equipped with Unitree **Dex1 two-finger parallel grippers** controlled live by webcam hand tracking (with keyboard control also available).
 
 ## 2. Completed Features & Roadmap
 
@@ -14,13 +14,13 @@ CameraBot tracks **both arms simultaneously** using a standard laptop/USB webcam
 - **Part 1 Baseline (Right-Arm Teleoperation):**
   - Fixed-base Unitree G1 standing stabilization (`assets/g1_23dof.xml`, shared controller in `scripts/g1_common.py`).
   - 3D world-landmark pose-to-joint mapping, neutral-pose calibration (`config/neutral_pose.json`), tracking-loss freeze with smooth resume, CSV recording/replay, and single-arm keyboard control (`scripts/keyboard_control_right_arm.py`).
-- **Part 2 (Bilateral Arm Mimic & Dex1 Grippers):**
-  - **Both Dex1 grippers integrated:** Left and right Dex1 two-finger prismatic grippers (`27` actuated DOFs total: 23 body/arm + 2 right gripper + 2 left gripper), controllable via keyboard (`scripts/keyboard_control_both_arms.py` and `scripts/keyboard_control_right_arm.py`).
+- **Part 2 (Bilateral Arm Mimic & Hand-Controlled Dex1 Grippers):**
+  - **Both Dex1 grippers integrated:** Left and right Dex1 two-finger prismatic grippers (`27` actuated DOFs total: 23 body/arm + 2 right gripper + 2 left gripper), controllable live via webcam hand tracking or manually via keyboard (`scripts/keyboard_control_both_arms.py` and `scripts/keyboard_control_right_arm.py`).
   - **Simultaneous bilateral webcam tracking (`scripts/pose_to_mujoco.py`):** Tracks both arms concurrently via `map_pose_to_joints()` with independent per-arm visibility (`check_bilateral_landmark_visibility()`), independent `TRACKING LOST` freeze, smooth resume ramps, EMA smoothing, and bilateral neutral-pose calibration.
-  - **Bilateral recording and replay (`scripts/replay_session.py`):** Records and replays both right and left arm targets and per-arm tracking statuses (backward-compatible with Part 1 single-arm CSVs).
+  - **Calibrated bilateral hand-to-gripper control (`scripts/pose_to_mujoco.py`):** Uses MediaPipe Hand Landmarker (`scripts/hand_landmarker.task`) to compute normalized hand closedness for each hand, matches hands to wrists independently, supports `O` / `F` per-hand open/fist calibration persisted to `config/hand_calibration.json`, and holds last gripper position on hand loss.
+  - **Bilateral recording and replay (`scripts/replay_session.py`):** Records and replays both right and left arm targets, gripper finger targets, hand closedness/calibration metadata, and per-arm tracking statuses (backward-compatible with Part 1 single-arm CSVs).
 
 ### Remaining Roadmap
-- **Webcam hand / finger tracking:** MediaPipe Hands (or fist/pinch gesture control) to open and close the Dex1 grippers from camera input (not implemented yet; grippers are currently keyboard-controlled).
 - **Waist & lower-body tracking:** Waist yaw, leg tracking, or full-body balance/locomotion (pelvis is currently fixed-base standing).
 - **Sensor fusion & evaluation:** Virtual IMU + camera sensor fusion and trajectory error comparison against ground truth.
 
@@ -28,7 +28,7 @@ CameraBot tracks **both arms simultaneously** using a standard laptop/USB webcam
 
 - **Physics Simulation:** MuJoCo `4.1.0` (`mujoco`, `mujoco.viewer`)
 - **Robot Model:** Unitree G1 23-DOF fixed-base MJCF with left & right Dex1 grippers (`assets/g1_23dof.xml`)
-- **Pose Estimation:** MediaPipe Pose Landmarker `1.3.0+` (`pose_landmarker_lite.task`, `pose_world_landmarks` for 3D geometry)
+- **Pose & Hand Estimation:** MediaPipe Pose Landmarker (`pose_landmarker_lite.task`, `pose_world_landmarks` for 3D arm geometry) and MediaPipe Hand Landmarker (`hand_landmarker.task`, 21 landmarks per hand)
 - **Video & HUD:** OpenCV (`opencv-python`)
 - **Math:** NumPy (`numpy`)
 
@@ -40,19 +40,21 @@ P4_camerabot/
 │   ├── g1_23dof.xml                   # Fixed-base Unitree G1 23-DOF + dual Dex1 grippers MJCF
 │   └── meshes/                        # G1 and Dex1 STL mesh assets
 ├── config/
-│   └── neutral_pose.json              # Saved bilateral neutral calibration offsets (auto-created)
+│   ├── neutral_pose.json              # Saved bilateral neutral pose offsets (auto-created)
+│   └── hand_calibration.json          # Saved per-hand open/fist closedness calibration (auto-created)
 ├── recordings/                        # Saved bilateral CSV tracking sessions (auto-created, gitignored)
 ├── scripts/
-│   ├── g1_common.py                   # Shared paths, G1 controller, bilateral mapping & visibility, calibration I/O
-│   ├── pose_to_mujoco.py              # Live bilateral webcam tracking -> MuJoCo G1 control + CSV recording
+│   ├── g1_common.py                   # Shared paths, G1 controller, bilateral mapping, hand math, calibration I/O
+│   ├── pose_to_mujoco.py              # Live bilateral webcam pose + hand tracking -> MuJoCo G1 + CSV recording
 │   ├── keyboard_control_both_arms.py  # Manual keyboard control for both arms + both Dex1 grippers
 │   ├── keyboard_control_right_arm.py  # Manual keyboard control for right arm + right Dex1 gripper
 │   ├── replay_session.py              # Replay recorded bilateral (or Part 1) CSV sessions in MuJoCo
 │   ├── webcam_pose_tracker.py         # Standalone webcam pose + right-arm angle preview
-│   ├── test_pose_mapping.py           # Automated validation suite (Part 1, grippers, bilateral & independent tracking)
+│   ├── test_pose_mapping.py           # Automated validation suite (A-V)
 │   ├── verify_model_viewer.py         # Mesh, actuator, joint limit & stability check
 │   ├── test_g1_load.py                # Quick MJCF inspection script
-│   └── pose_landmarker_lite.task      # MediaPipe Pose Landmarker model
+│   ├── pose_landmarker_lite.task      # MediaPipe Pose Landmarker model
+│   └── hand_landmarker.task           # MediaPipe Hand Landmarker model
 ├── unitree_ros/                       # Upstream Unitree ROS description submodule (reference)
 ├── G1_Arm_Simulation_3_Parts.docx     # 3-part project plan document
 ├── requirements.txt                   # Python dependencies
@@ -89,7 +91,7 @@ pip install -r requirements.txt
 
 ## 7. MediaPipe Model Setup
 
-The Pose Landmarker model is stored at `scripts/pose_landmarker_lite.task`. All tracking scripts resolve this path relative to the `scripts/` folder, so they work from any working directory. If the file is missing, `ensure_pose_landmarker_model()` in `scripts/g1_common.py` automatically downloads it on first run.
+The Pose Landmarker model (`scripts/pose_landmarker_lite.task`) and Hand Landmarker model (`scripts/hand_landmarker.task`) are stored in `scripts/`. All tracking scripts resolve these paths relative to `scripts/`, so they work from any working directory. If either file is missing, `ensure_pose_landmarker_model()` / `ensure_hand_landmarker_model()` in `scripts/g1_common.py` automatically downloads it on first run.
 
 ## 8. How to Launch Keyboard Control Simulation
 
@@ -143,19 +145,26 @@ python scripts\webcam_pose_tracker.py
 
 **Live bilateral tracking features:**
 - **Independent arm visibility & HUD:** Right arm skeleton/HUD renders green when tracking (`R Pitch / Roll / Elbow`), left arm renders cyan (`L Pitch / Roll / Elbow`), and either arm turns red (`RIGHT: TRACKING LOST` / `LEFT: TRACKING LOST`) independently if hidden.
+- **Independent hand-to-gripper control:** Each detected hand maps normalized fingertip-to-wrist closedness to its corresponding Dex1 gripper (`R HAND` / `L HAND` HUD shows raw closedness, normalized closedness, gripper `%`, and calibration range). Hiding a hand freezes that claw at its last position while the other continues tracking.
 - **Independent `TRACKING LOST` protection:** Hiding one arm freezes only that arm at its last valid target while the other arm keeps tracking; hiding both freezes both. When a hidden arm returns, its smoothing alpha ramps back up smoothly to prevent jumps.
 - **FPS & REC overlays:** Displayed on the webcam window.
 - **Quit:** Press `q` in the webcam window or `ESC` in the MuJoCo viewer.
 
-## 10. Neutral Pose Calibration Instructions
+## 10. Neutral Pose & Hand Calibration Instructions
 
+### Neutral Arm Pose (`C` key)
 1. Launch `python scripts\pose_to_mujoco.py`.
 2. Press `C` (in either the MuJoCo viewer or the webcam window) to start calibration.
 3. Hold **both** arms hanging naturally at your sides in clear view of the webcam.
 4. Wait for a valid visible pose for both arms to be captured (up to 5 seconds).
 5. The terminal and HUD confirm success and save offsets for both arms to `config/neutral_pose.json` (creating `config/` automatically if needed). If both arms are not clearly visible within 5 seconds, calibration cancels safely without overwriting previous offsets.
 
-Saved calibration loads automatically on startup; missing or malformed calibration files fall back safely to zero offsets.
+### Hand Open / Fist Calibration (`O` / `F` keys)
+1. While `pose_to_mujoco.py` is tracking your hand(s), hold one or both hands **open** and press `O` (in either the webcam window or MuJoCo viewer) to capture open-hand calibration.
+2. Close one or both hands into a **fist** and press `F` to capture fist calibration.
+3. Calibration updates independently for whichever hand(s) are currently detected and persists to `config/hand_calibration.json`.
+
+Saved calibrations load automatically on startup; missing or malformed files fall back safely to defaults.
 
 ## 11. Session Recording and Replay Instructions
 
@@ -196,5 +205,5 @@ python scripts\replay_session.py --headless
 
 - **Fixed-base standing:** The G1 pelvis is fixed to the world (`pos="0 0 0.793"`) so the robot remains upright while focusing on upper-body teleoperation (waist yaw, leg tracking, and balancing are not implemented yet).
 - **Unobservable DOFs:** With 3 tracked landmarks per arm (shoulder, elbow, wrist), `shoulder_yaw_joint` and `wrist_roll_joint` on both arms are held at `0.0 rad` during webcam tracking (all remain controllable via keyboard in `keyboard_control_both_arms.py`).
-- **Keyboard-only grippers:** Both Dex1 grippers are integrated and controllable via keyboard (`B`/`N` for right, `[`/`]` for left), while webcam hand/finger tracking for claws is not implemented yet.
+- **Grippers:** Both Dex1 grippers are integrated and controlled live by webcam hand tracking (with keyboard control via `keyboard_control_both_arms.py` / `keyboard_control_right_arm.py` as well).
 - **No self-collision avoidance:** Body-collision and joint-velocity safety limits are not yet enforced during live webcam tracking.

@@ -373,15 +373,16 @@ def calculate_hand_closedness(hand_landmarks):
     if palm_size < MIN_VECTOR_NORM:
         return None
 
-    # Calculate fingertip-to-wrist distances
+    # Calculate fingertip-to-wrist distances normalized by palm size.
+    # On a real human hand:
+    #   - Open hand: mean(tip / palm) is ~1.75 - 2.0
+    #   - Closed fist: fingers curl onto palm, mean(tip / palm) is ~0.75 - 0.95
     tip_distances = np.linalg.norm(tips - wrist, axis=1)
+    mean_ratio = float(np.mean(tip_distances / palm_size))
 
-    # Normalize by palm size
-    normalized_distances = tip_distances / palm_size
-
-    # Closedness: 1 - normalized_distance (so closed fist = small distance = high closedness)
-    # Average across all 5 fingertips
-    closedness = 1.0 - float(np.mean(normalized_distances))
+    open_ratio = 1.90
+    fist_ratio = 0.75
+    closedness = (open_ratio - mean_ratio) / (open_ratio - fist_ratio)
 
     # Clamp to [0, 1]
     return float(np.clip(closedness, 0.0, 1.0))

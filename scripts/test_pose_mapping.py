@@ -1039,6 +1039,22 @@ def test_hand_closedness_calculation():
     assert calculate_hand_closedness([]) is None
     assert calculate_hand_closedness([FakeLandmark(0,0,0) for _ in range(10)]) is None
 
+    # Test realistic human hand proportions (MCP at 1.0 * palm, tips at ~1.85 open / ~0.85 fist)
+    def realistic_hand(tip_ratio):
+        lms = [FakeLandmark(0.0, 0.0, 0.0) for _ in range(21)]
+        for idx in (5, 9, 13, 17):
+            lms[idx] = FakeLandmark(0.0, 1.0, 0.0)
+        for idx in (4, 8, 12, 16, 20):
+            lms[idx] = FakeLandmark(0.0, tip_ratio, 0.0)
+        return lms
+
+    r_open = calculate_hand_closedness(realistic_hand(1.85))
+    r_half = calculate_hand_closedness(realistic_hand(1.25))
+    r_fist = calculate_hand_closedness(realistic_hand(0.85))
+    assert r_open < 0.20, f"Realistic open hand closedness too high: {r_open:.3f}"
+    assert 0.35 < r_half < 0.75, f"Realistic half-closed hand out of mid-range: {r_half:.3f}"
+    assert r_fist > 0.75, f"Realistic fist closedness too low: {r_fist:.3f}"
+
     print(f"  PASS: open_closedness={open_closedness:.3f}, closed_closedness={closed_closedness:.3f}, separation={closed_closedness-open_closedness:.3f}")
 
 
@@ -1475,7 +1491,7 @@ def test_replay_with_new_csv_format():
                 # Tracking status (2)
                 "TRACKING", "TRACKING",
             ])
-            # Frame 1: calibration changed
+            # Frame 1: calibration changed and grippers closed
             writer.writerow([
                 "0.033333",
                 "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0",
@@ -1484,7 +1500,7 @@ def test_replay_with_new_csv_format():
                 "0.0", "0.0", "1.385",
                 "0.0", "0.0", "0.0", "1.385", "0.0",
                 "0.0", "0.0", "0.0", "1.385", "0.0",
-                "0.01", "0.01", "0.01", "0.01",
+                "-0.02", "-0.02", "-0.02", "-0.02",
                 "0.3", "0.4",
                 "0.10", "0.90", "0.12", "0.88",  # Updated calibration
                 "DETECTED", "DETECTED",
@@ -1503,11 +1519,13 @@ def test_replay_with_new_csv_format():
         assert frames[1]["right_hand_open_cal"] == 0.10
         assert frames[1]["right_hand_fist_cal"] == 0.90
 
-        # Verify replay works
+        # Verify replay works and drives grippers to closed targets
         from replay_session import replay
-        replay(csv_path, speed=1.0, headless=True, settle_sec=0.5)
+        final_pos = replay(csv_path, speed=1.0, headless=True, settle_sec=1.5)
+        assert final_pos["right_gripper"]["right_dex1_finger_joint_1"] < -0.01
+        assert final_pos["left_gripper"]["left_dex1_finger_joint_1"] < -0.01
 
-        print("  PASS: Replay works with enhanced CSV format including calibration data")
+        print("  PASS: Replay works with enhanced CSV format including calibration and gripper targets")
 
 
 def main():
