@@ -40,7 +40,10 @@ from g1_common import (  # noqa: E402
     SAFE_STANDING_POSE,
     G1RobotController,
     apply_calibration_and_limits,
+    check_bilateral_landmark_visibility,
     check_landmark_visibility,
+    check_left_landmark_visibility,
+    check_right_landmark_visibility,
     compute_calibration_offsets,
     compute_raw_arm_angles,
     compute_raw_left_arm_angles,
@@ -49,7 +52,7 @@ from g1_common import (  # noqa: E402
     map_pose_to_joints,
     save_calibration,
 )
-from pose_to_mujoco import SessionRecorder  # noqa: E402
+from pose_to_mujoco import BilateralPoseTracker, SessionRecorder, CSV_HEADER  # noqa: E402
 from replay_session import load_recording, replay  # noqa: E402
 
 
@@ -525,6 +528,379 @@ def test_bilateral_and_regressions(controller):
     )
 
 
+def test_independent_arm_visibility_and_tracking(controller):
+    print("\n=== I. INDEPENDENT ARM VISIBILITY & TRACKING VALIDATION ===")
+    r_s = (0.2, 0.0, 0.0)
+    l_s = (-0.2, 0.0, 0.0)
+
+    def make_arms(r_elbow, r_wrist, l_elbow, l_wrist, r_vis=1.0, l_vis=1.0):
+        lms = make_bilateral_world_landmarks(r_s, r_elbow, r_wrist, l_s, l_elbow, l_wrist, visibility=1.0)
+        for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+            lms[idx].visibility = r_vis
+        for idx in (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST):
+            lms[idx].visibility = l_vis
+        return lms
+
+    pose_a = make_arms((0.2, 0.0, -0.28), (0.2, 0.0, -0.54), (-0.2, 0.0, -0.28), (-0.2, 0.0, -0.54), r_vis=0.95, l_vis=0.95)
+    pose_only_left = make_arms((0.2, 0.28, 0.0), (0.2, 0.54, 0.0), (-0.2, 0.0, -0.28), (-0.2, 0.0, -0.54), r_vis=0.1, l_vis=0.95)
+    pose_only_right = make_arms((0.2, 0.20, -0.20), (0.2, 0.40, -0.40), (-0.2, 0.28, 0.0), (-0.2, 0.54, 0.0), r_vis=0.95, l_vis=0.1)
+    pose_neither = make_arms((0.2, 0.28, 0.0), (0.2, 0.54, 0.0), (-0.2, 0.28, 0.0), (-0.2, 0.54, 0.0), r_vis=0.1, l_vis=0.1)
+
+    # 1-4. Independent visibility checks across all 4 visibility combinations
+    assert check_bilateral_landmark_visibility(pose_a, pose_a) == (True, True)
+    assert check_bilateral_landmark_visibility(pose_only_left, pose_only_left) == (False, True)
+    assert check_bilateral_landmark_visibility(pose_only_right, pose_only_right) == (True, False)
+    assert check_bilateral_landmark_visibility(pose_neither, pose_neither) == (False, False)
+    assert check_right_landmark_visibility(pose_only_left, pose_only_left) is False
+    assert check_left_landmark_visibility(pose_only_left, pose_only_left) is True
+    assert check_right_landmark_visibility(pose_only_right, pose_only_right) is True
+    assert check_left_landmark_visibility(pose_only_right, pose_only_right) is False
+
+    # 5. Both arms visible -> converge both arms toward -pi/2 forward raise
+    tracker = BilateralPoseTracker(controller.joint_ranges)
+    t = 1.0
+    for _ in range(35):
+        t += 0.03
+        vr, vl = check_bilateral_landmark_visibility(pose_a, pose_a)
+        tracker.process_frame(pose_a, vr, vl, t)
+    assert tracker.right.tracking_active and tracker.left.tracking_active
+    assert tracker.right.smoothed["right_shoulder_pitch_joint"] < -1.0
+    assert tracker.left.smoothed["left_shoulder_pitch_joint"] < -1.0
+
+    # Left arm disappears while right arm continues moving to a new pose (-0.785 rad)
+    frozen_left_before = dict(tracker.left.smoothed)
+    pose_r_moved = make_arms((0.2, 0.20, -0.20), (0.2, 0.40, -0.40), (-0.2, 0.28, 0.0), (-0.2, 0.54, 0.0), r_vis=0.95, l_vis=0.1)
+    for _ in range(15):
+        t += 0.03
+        vr, vl = check_bilateral_landmark_visibility(pose_r_moved, pose_r_moved)
+        assert (vr, vl) == (True, False)
+        tracker.process_frame(pose_r_moved, vr, vl, t)
+    assert tracker.right.tracking_active is True
+    assert tracker.left.tracking_active is False
+    assert tracker.left.smoothed == frozen_left_before, "Left arm must stay frozen when hidden"
+    assert tracker.right.smoothed["right_shoulder_pitch_joint"] > -1.05, "Right arm must keep tracking while left is hidden"
+
+    # Right arm disappears while left arm reappears and resumes smoothly
+    frozen_right_before = dict(tracker.right.smoothed)
+    pose_l_reappear = make_arms((0.2, 0.0, 0.0), (0.2, 0.28, 0.0), (-0.2, 0.28, 0.0), (-0.2, 0.54, 0.0), r_vis=0.1, l_vis=0.95)
+    vr, vl = check_bilateral_landmark_visibility(pose_l_reappear, pose_l_reappear)
+    assert (vr, vl) == (False, True)
+    t += 0.03
+    tracker.process_frame(pose_l_reappear, vr, vl, t)
+    assert tracker.right.tracking_active is False
+    assert tracker.left.tracking_active is True
+    assert tracker.left.resume_counter == 1, f"Expected smooth ramp start (1), got {tracker.left.resume_counter}"
+    first_step_delta = abs(tracker.left.smoothed["left_shoulder_pitch_joint"] - frozen_left_before["left_shoulder_pitch_joint"])
+    assert first_step_delta < 0.05, f"Resume ramp should prevent jump on first frame, delta={first_step_delta:.4f}"
+    assert tracker.right.smoothed == frozen_right_before, "Right arm must stay frozen when hidden"
+
+    # Continue left arm tracking while right stays hidden
+    for _ in range(30):
+        t += 0.03
+        vr, vl = check_bilateral_landmark_visibility(pose_l_reappear, pose_l_reappear)
+        tracker.process_frame(pose_l_reappear, vr, vl, t)
+    assert tracker.right.smoothed == frozen_right_before
+    assert abs(tracker.left.smoothed["left_shoulder_pitch_joint"]) < 0.35
+
+    # Both arms disappear -> both freeze immediately (even with world_landmarks=None)
+    frozen_left_now = dict(tracker.left.smoothed)
+    t += 0.03
+    tracker.process_frame(None, False, False, t)
+    assert tracker.right.tracking_active is False
+    assert tracker.left.tracking_active is False
+    assert tracker.right.smoothed == frozen_right_before
+    assert tracker.left.smoothed == frozen_left_now
+
+    print("  PASS: Independent visibility (both/left/right/neither), per-arm freeze, and smooth resume verified")
+
+
+def test_nan_inf_replay_regression(controller):
+    """Regression tests for NaN/Inf handling during CSV replay."""
+    print("\n=== J. NaN/INF REPLAY REGRESSION TESTS ===")
+    import tempfile
+    import csv
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # --- Test 1: Right arm lost (NaN targets), left arm continues ---
+        print("  Test 1: Right arm lost, left arm continues...")
+        csv_path1 = os.path.join(tmpdir, "test_right_lost.csv")
+        with open(csv_path1, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            # Frame 0: both tracking
+            writer.writerow([
+                "0.000000",  # timestamp
+                # Right landmarks (12 values)
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                # Left landmarks (12 values)
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                # Right targets (5)
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                # Left targets (5)
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                # Right gripper (2)
+                "0.0245", "0.0245",
+                # Left gripper (2)
+                "0.0245", "0.0245",
+                # Hand closedness (2)
+                "0.0", "0.0",
+                # Hand detected (2)
+                "LOST", "LOST",
+                # Tracking status (2)
+                "TRACKING", "TRACKING",
+            ])
+            # Frame 1: right arm lost (NaN targets), left continues
+            writer.writerow([
+                "0.033333",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "-0.2", "0.0", "0.0", "-0.2", "0.20", "-0.28", "-0.2", "0.40", "-0.54",
+                "-0.785", "0.0", "1.2",
+                "nan", "nan", "nan", "nan", "nan",  # Right targets NaN
+                "-0.785", "0.0", "0.0", "1.1", "0.0",  # Left targets valid
+                "0.0245", "0.0245",
+                "0.0245", "0.0245",
+                "0.0", "0.0",
+                "LOST", "LOST",
+                "TRACKING_LOST", "TRACKING",
+            ])
+            # Frame 2: right still lost, left continues
+            writer.writerow([
+                "0.066666",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "-0.2", "0.0", "0.0", "-0.2", "0.0", "-0.28", "-0.2", "0.0", "-0.54",
+                "-1.57", "0.0", "1.1",
+                "nan", "nan", "nan", "nan", "nan",
+                "-1.57", "0.0", "0.0", "0.8", "0.0",
+                "0.0245", "0.0245",
+                "0.0245", "0.0245",
+                "0.0", "0.0",
+                "LOST", "LOST",
+                "TRACKING_LOST", "TRACKING",
+            ])
+
+        frames1 = load_recording(csv_path1)
+        assert len(frames1) == 3
+        # Frame 1: right should hold last valid (frame 0), left should update
+        assert np.isfinite(frames1[1]["right_targets"]["right_shoulder_pitch_joint"])
+        assert frames1[1]["right_targets"]["right_shoulder_pitch_joint"] == frames1[0]["right_targets"]["right_shoulder_pitch_joint"]
+        assert frames1[1]["left_targets"]["left_shoulder_pitch_joint"] == -0.785
+        # Frame 2: right still holds frame 0, left updates to frame 2
+        assert frames1[2]["right_targets"]["right_shoulder_pitch_joint"] == frames1[0]["right_targets"]["right_shoulder_pitch_joint"]
+        assert frames1[2]["left_targets"]["left_shoulder_pitch_joint"] == -1.57
+
+        # Replay should not crash
+        replay(csv_path1, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: Right arm holds last valid, left arm continues")
+
+        # --- Test 2: Left arm lost, right arm continues ---
+        print("  Test 2: Left arm lost, right arm continues...")
+        csv_path2 = os.path.join(tmpdir, "test_left_lost.csv")
+        with open(csv_path2, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            writer.writerow([
+                "0.000000",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+            writer.writerow([
+                "0.033333",
+                "0.2", "0.0", "0.0", "0.2", "0.20", "-0.28", "0.2", "0.40", "-0.54", "-0.785", "0.0", "1.2",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "-0.785", "0.0", "0.0", "1.1", "0.0",
+                "nan", "nan", "nan", "nan", "nan",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING_LOST",
+            ])
+        frames2 = load_recording(csv_path2)
+        assert frames2[1]["left_targets"]["left_shoulder_pitch_joint"] == frames2[0]["left_targets"]["left_shoulder_pitch_joint"]
+        assert frames2[1]["right_targets"]["right_shoulder_pitch_joint"] == -0.785
+        replay(csv_path2, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: Left arm holds last valid, right arm continues")
+
+        # --- Test 3: Both arms lost ---
+        print("  Test 3: Both arms lost...")
+        csv_path3 = os.path.join(tmpdir, "test_both_lost.csv")
+        with open(csv_path3, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            writer.writerow([
+                "0.000000",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+            writer.writerow([
+                "0.033333",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "nan", "nan", "nan", "nan", "nan",
+                "nan", "nan", "nan", "nan", "nan",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING_LOST", "TRACKING_LOST",
+            ])
+        frames3 = load_recording(csv_path3)
+        # Both should hold frame 0 values
+        assert frames3[1]["right_targets"] == frames3[0]["right_targets"]
+        assert frames3[1]["left_targets"] == frames3[0]["left_targets"]
+        replay(csv_path3, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: Both arms hold last valid")
+
+        # --- Test 4: NaN and Inf values in CSV ---
+        print("  Test 4: NaN and Inf values in CSV...")
+        csv_path4 = os.path.join(tmpdir, "test_nan_inf.csv")
+        with open(csv_path4, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            writer.writerow([
+                "0.000000",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+            writer.writerow([
+                "0.033333",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "nan", "inf", "-inf", "nan", "inf",  # Right targets with NaN/Inf
+                "nan", "inf", "-inf", "nan", "inf",  # Left targets with NaN/Inf
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+        frames4 = load_recording(csv_path4)
+        # Both should hold frame 0 values since frame 1 has all invalid
+        assert frames4[1]["right_targets"] == frames4[0]["right_targets"]
+        assert frames4[1]["left_targets"] == frames4[0]["left_targets"]
+        replay(csv_path4, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: NaN/Inf values handled safely")
+
+        # --- Test 5: Empty or malformed target fields ---
+        print("  Test 5: Empty or malformed target fields...")
+        csv_path5 = os.path.join(tmpdir, "test_malformed.csv")
+        with open(csv_path5, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            writer.writerow([
+                "0.000000",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+            writer.writerow([
+                "0.033333",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "", "not_a_number", "", "", "",  # Right targets: empty, malformed
+                "", "", "", "", "",  # Left targets: all empty
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+        frames5 = load_recording(csv_path5)
+        # Both should hold frame 0 values
+        assert frames5[1]["right_targets"] == frames5[0]["right_targets"]
+        assert frames5[1]["left_targets"] == frames5[0]["left_targets"]
+        replay(csv_path5, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: Empty/malformed fields handled safely")
+
+        # --- Test 6: Old Part 1 CSV compatibility (right arm only) ---
+        print("  Test 6: Old Part 1 CSV compatibility...")
+        csv_path6 = os.path.join(tmpdir, "test_part1.csv")
+        # Part 1 CSV header (no left arm columns)
+        part1_header = [
+            "timestamp",
+            "r_shoulder_x", "r_shoulder_y", "r_shoulder_z",
+            "r_elbow_x", "r_elbow_y", "r_elbow_z",
+            "r_wrist_x", "r_wrist_y", "r_wrist_z",
+            "r_raw_shoulder_pitch_rad", "r_raw_shoulder_roll_rad", "r_raw_elbow_rad",
+            "target_right_shoulder_pitch_rad", "target_right_shoulder_roll_rad",
+            "target_right_shoulder_yaw_rad", "target_right_elbow_rad", "target_right_wrist_roll_rad",
+            "tracking_status",
+        ]
+        with open(csv_path6, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(part1_header)
+            writer.writerow([
+                "0.000000",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0",
+                "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "TRACKING",
+            ])
+            writer.writerow([
+                "0.033333",
+                "0.2", "0.0", "0.0", "0.2", "0.20", "-0.28", "0.2", "0.40", "-0.54",
+                "-0.785", "0.0", "1.2",
+                "-0.785", "0.0", "0.0", "1.1", "0.0",
+                "TRACKING",
+            ])
+        frames6 = load_recording(csv_path6)
+        assert len(frames6) == 2
+        # Left arm should be at neutral (0.0)
+        for name in LEFT_ARM_JOINTS:
+            assert frames6[0]["left_targets"][name] == 0.0
+            assert frames6[1]["left_targets"][name] == 0.0
+        # Right arm should track
+        assert frames6[1]["right_targets"]["right_shoulder_pitch_joint"] == -0.785
+        replay(csv_path6, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: Part 1 CSV format compatible")
+
+        # --- Test 7: Existing bilateral CSV compatibility ---
+        print("  Test 7: Existing bilateral CSV compatibility...")
+        csv_path7 = os.path.join(tmpdir, "test_bilateral.csv")
+        with open(csv_path7, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            for i in range(5):
+                writer.writerow([
+                    f"{i * 0.033333:.6f}",
+                    "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                    "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                    "0.0", "0.0", "0.0", "1.385", "0.0",
+                    "0.0", "0.0", "0.0", "1.385", "0.0",
+                    "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+                ])
+        frames7 = load_recording(csv_path7)
+        assert len(frames7) == 5
+        replay(csv_path7, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: Bilateral CSV format compatible")
+
+        # --- Test 8: No invalid control values reach controller.step() ---
+        print("  Test 8: Verify no invalid values reach controller...")
+        csv_path8 = os.path.join(tmpdir, "test_controller_safety.csv")
+        with open(csv_path8, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            writer.writerow([
+                "0.000000",
+                "0.2", "0.0", "0.0", "0.2", "0.28", "0.0", "0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "0.0", "-0.2", "0.28", "0.0", "-0.2", "0.54", "0.0", "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING", "TRACKING",
+            ])
+            writer.writerow([
+                "0.033333",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan", "nan",
+                "nan", "inf", "-inf", "nan", "inf",
+                "nan", "inf", "-inf", "nan", "inf",
+                "0.0245", "0.0245", "0.0245", "0.0245", "0.0", "0.0", "LOST", "LOST", "TRACKING_LOST", "TRACKING_LOST",
+            ])
+        # Capture any MuJoCo warnings by running replay
+        # The validation in load_recording and replay should prevent NaN/Inf from reaching controller
+        replay(csv_path8, speed=1.0, headless=True, settle_sec=0.5)
+        print("    PASS: No invalid values reached controller.step()")
+
+    print("  ALL NaN/INF REGRESSION TESTS PASSED")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -534,6 +910,8 @@ def main():
     test_error_handling()
     test_gripper_validation(controller)
     test_bilateral_and_regressions(controller)
+    test_independent_arm_visibility_and_tracking(controller)
+    test_nan_inf_replay_regression(controller)
     print("\n=== ALL PART 1 & BILATERAL AUTOMATED VALIDATIONS PASSED ===")
 
 

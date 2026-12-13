@@ -1,8 +1,10 @@
 """
-Live webcam pose tracking -> MuJoCo Unitree G1 BOTH arms control (Part 2).
+Live webcam pose tracking -> MuJoCo Unitree G1 BOTH arms control (Part 2 - Bilateral Hand Tracking).
 - Fixed-base standing G1 with active stabilization on legs, waist
 - Uses MediaPipe pose_world_landmarks for 3D joint mapping, pose_landmarks for display
+- MediaPipe Hand Landmarker for bilateral hand closedness -> Dex1 gripper control
 - Neutral pose calibration saved to config/neutral_pose.json
+- Hand calibration saved to config/hand_calibration.json
 - FPS overlay, TRACKING LOST freeze + smooth resume (per arm), and CSV session recording
 """
 import argparse
@@ -42,21 +44,32 @@ from g1_common import (  # noqa: E402
     LEFT_SHOULDER,
     LEFT_WRIST,
     G1RobotController,
-    apply_calibration_and_limits,
-    check_landmark_visibility,
+    check_bilateral_landmark_visibility,
     compute_calibration_offsets,
     compute_raw_arm_angles,
     compute_raw_left_arm_angles,
     ensure_pose_landmarker_model,
+    ensure_hand_landmarker_model,
     get_landmark_3d,
     load_calibration,
+    load_hand_calibration,
+    map_pose_to_joints,
     save_calibration,
+    save_hand_calibration,
+    calculate_hand_closedness,
+    map_closedness_to_gripper,
+    DEFAULT_HAND_CALIBRATION,
+    GRIPPER_OPEN_POS,
+    GRIPPER_CLOSED_POS,
 )
 
 CALIBRATION_TIMEOUT_SEC = 5.0
 BASE_SMOOTHING_ALPHA = 0.30
 RESUME_RAMP_FRAMES = 25
+GRIPPER_SMOOTHING_ALPHA = 0.40  # Faster response for grippers (~0.2s)
 
+# CSV_HEADER includes arm landmarks, raw angles, targets, tracking status,
+# plus hand closedness and gripper targets
 CSV_HEADER = [
     "timestamp",
     # Right arm landmarks
@@ -71,13 +84,21 @@ CSV_HEADER = [
     "r_raw_shoulder_pitch_rad", "r_raw_shoulder_roll_rad", "r_raw_elbow_rad",
     # Left arm raw angles
     "l_raw_shoulder_pitch_rad", "l_raw_shoulder_roll_rad", "l_raw_elbow_rad",
-    # Right arm targets (matching replay_session.py expected names)
+    # Right arm targets
     "target_right_shoulder_pitch_rad", "target_right_shoulder_roll_rad",
     "target_right_shoulder_yaw_rad", "target_right_elbow_rad", "target_right_wrist_roll_rad",
-    # Left arm targets (matching replay_session.py expected names)
+    # Left arm targets
     "target_left_shoulder_pitch_rad", "target_left_shoulder_roll_rad",
     "target_left_shoulder_yaw_rad", "target_left_elbow_rad", "target_left_wrist_roll_rad",
-    # Tracking status per arm (matching replay_session.py expected names)
+    # Right gripper targets
+    "target_right_dex1_finger_joint_1_rad", "target_right_dex1_finger_joint_2_rad",
+    # Left gripper targets
+    "target_left_dex1_finger_joint_1_rad", "target_left_dex1_finger_joint_2_rad",
+    # Hand closedness values
+    "right_hand_closedness", "left_hand_closedness",
+    # Hand detection status
+    "right_hand_detected", "left_hand_detected",
+    # Tracking status per arm
     "right_tracking_status", "left_tracking_status",
 ]
 
@@ -93,6 +114,13 @@ class SessionRecorder:
         self.file_path = None
         self.start_time = 0.0
         self.row_count = 0
+        # Track last valid targets for each arm to write during tracking loss
+        self._last_valid_right_targets = None
+        self._last_valid_left_targets = None
+        self._last_valid_right_gripper = None
+        self._last_valid_left_gripper = None
+        self._last_valid_right_closedness = None
+        self._last_valid_left_closedness = None
 
     @property
     def is_recording(self):
@@ -111,11 +139,21 @@ class SessionRecorder:
             self.writer.writerow(CSV_HEADER)
             self.start_time = time.perf_counter()
             self.row_count = 0
+            # Reset last valid tracking
+            self._last_valid_right_targets = None
+            self._last_valid_left_targets = None
+            self._last_valid_right_gripper = None
+            self._last_valid_left_gripper = None
+            self._last_valid_right_closedness = None
+            self._last_valid_left_closedness = None
             print(f"\n[REC] Recording started: {self.file_path}")
             return self.file_path
 
     def log_frame(self, world_landmarks, raw_right, raw_left, targets_right, targets_left,
-                  tracking_right_valid, tracking_left_valid):
+                  tracking_right_valid, tracking_left_valid,
+                  right_gripper_targets=None, left_gripper_targets=None,
+                  right_closedness=None, left_closedness=None,
+                  right_hand_detected=False, left_hand_detected=False):
         with self._lock:
             if self.writer is None:
                 return
@@ -157,7 +195,7 @@ class SessionRecorder:
                 l_lm_vals = ["nan"] * 12
                 l_status = "TRACKING_LOST"
 
-            # Right arm targets (use NaN if None)
+            # Right arm targets: use current if tracking, otherwise last valid
             if targets_right is not None:
                 r_tgt_vals = [
                     f"{targets_right['right_shoulder_pitch_joint']:.6f}",
@@ -166,10 +204,22 @@ class SessionRecorder:
                     f"{targets_right['right_elbow_joint']:.6f}",
                     f"{targets_right['right_wrist_roll_joint']:.6f}",
                 ]
+                # Update last valid
+                self._last_valid_right_targets = targets_right
+            elif self._last_valid_right_targets is not None:
+                # Tracking lost - write last valid targets (hold position)
+                r_tgt_vals = [
+                    f"{self._last_valid_right_targets['right_shoulder_pitch_joint']:.6f}",
+                    f"{self._last_valid_right_targets['right_shoulder_roll_joint']:.6f}",
+                    f"{self._last_valid_right_targets['right_shoulder_yaw_joint']:.6f}",
+                    f"{self._last_valid_right_targets['right_elbow_joint']:.6f}",
+                    f"{self._last_valid_right_targets['right_wrist_roll_joint']:.6f}",
+                ]
             else:
+                # No previous valid data - write NaN (should only happen at start)
                 r_tgt_vals = ["nan"] * 5
 
-            # Left arm targets (use NaN if None)
+            # Left arm targets: use current if tracking, otherwise last valid
             if targets_left is not None:
                 l_tgt_vals = [
                     f"{targets_left['left_shoulder_pitch_joint']:.6f}",
@@ -178,8 +228,71 @@ class SessionRecorder:
                     f"{targets_left['left_elbow_joint']:.6f}",
                     f"{targets_left['left_wrist_roll_joint']:.6f}",
                 ]
+                # Update last valid
+                self._last_valid_left_targets = targets_left
+            elif self._last_valid_left_targets is not None:
+                # Tracking lost - write last valid targets (hold position)
+                l_tgt_vals = [
+                    f"{self._last_valid_left_targets['left_shoulder_pitch_joint']:.6f}",
+                    f"{self._last_valid_left_targets['left_shoulder_roll_joint']:.6f}",
+                    f"{self._last_valid_left_targets['left_shoulder_yaw_joint']:.6f}",
+                    f"{self._last_valid_left_targets['left_elbow_joint']:.6f}",
+                    f"{self._last_valid_left_targets['left_wrist_roll_joint']:.6f}",
+                ]
             else:
+                # No previous valid data - write NaN
                 l_tgt_vals = ["nan"] * 5
+
+            # Right gripper targets
+            if right_gripper_targets is not None:
+                r_grip_vals = [
+                    f"{right_gripper_targets.get('right_dex1_finger_joint_1', GRIPPER_OPEN_POS):.6f}",
+                    f"{right_gripper_targets.get('right_dex1_finger_joint_2', GRIPPER_OPEN_POS):.6f}",
+                ]
+                self._last_valid_right_gripper = right_gripper_targets
+            elif self._last_valid_right_gripper is not None:
+                r_grip_vals = [
+                    f"{self._last_valid_right_gripper.get('right_dex1_finger_joint_1', GRIPPER_OPEN_POS):.6f}",
+                    f"{self._last_valid_right_gripper.get('right_dex1_finger_joint_2', GRIPPER_OPEN_POS):.6f}",
+                ]
+            else:
+                r_grip_vals = ["nan"] * 2
+
+            # Left gripper targets
+            if left_gripper_targets is not None:
+                l_grip_vals = [
+                    f"{left_gripper_targets.get('left_dex1_finger_joint_1', GRIPPER_OPEN_POS):.6f}",
+                    f"{left_gripper_targets.get('left_dex1_finger_joint_2', GRIPPER_OPEN_POS):.6f}",
+                ]
+                self._last_valid_left_gripper = left_gripper_targets
+            elif self._last_valid_left_gripper is not None:
+                l_grip_vals = [
+                    f"{self._last_valid_left_gripper.get('left_dex1_finger_joint_1', GRIPPER_OPEN_POS):.6f}",
+                    f"{self._last_valid_left_gripper.get('left_dex1_finger_joint_2', GRIPPER_OPEN_POS):.6f}",
+                ]
+            else:
+                l_grip_vals = ["nan"] * 2
+
+            # Hand closedness
+            if right_closedness is not None:
+                r_closed_val = f"{right_closedness:.6f}"
+                self._last_valid_right_closedness = right_closedness
+            elif self._last_valid_right_closedness is not None:
+                r_closed_val = f"{self._last_valid_right_closedness:.6f}"
+            else:
+                r_closed_val = "nan"
+
+            if left_closedness is not None:
+                l_closed_val = f"{left_closedness:.6f}"
+                self._last_valid_left_closedness = left_closedness
+            elif self._last_valid_left_closedness is not None:
+                l_closed_val = f"{self._last_valid_left_closedness:.6f}"
+            else:
+                l_closed_val = "nan"
+
+            # Hand detection status
+            r_hand_det = "DETECTED" if right_hand_detected else "LOST"
+            l_hand_det = "DETECTED" if left_hand_detected else "LOST"
 
             row = [
                 f"{ts:.6f}",
@@ -187,6 +300,10 @@ class SessionRecorder:
                 *l_lm_vals,
                 *r_tgt_vals,
                 *l_tgt_vals,
+                *r_grip_vals,
+                *l_grip_vals,
+                r_closed_val, l_closed_val,
+                r_hand_det, l_hand_det,
                 r_status, l_status,
             ]
             self.writer.writerow(row)
@@ -205,10 +322,213 @@ class SessionRecorder:
             return path
 
 
+class HandTracker:
+    """Independent per-hand closedness tracking with smoothing and hold-on-loss."""
+
+    def __init__(self, label, default_open=DEFAULT_HAND_CALIBRATION["right_open"], default_fist=DEFAULT_HAND_CALIBRATION["right_fist"]):
+        self.label = label
+        self.open_cal = default_open
+        self.fist_cal = default_fist
+        self.smoothed_closedness = 0.0  # Start at open
+        self.smoothed_gripper_pos = GRIPPER_OPEN_POS
+        self.last_closedness = None
+        self.last_valid_time = 0.0
+        self.tracking_active = False
+        self.was_tracking_lost = True
+        self.frame_counter = 0  # For every-second-frame processing
+
+    def update_calibration(self, open_val, fist_val):
+        self.open_cal = open_val
+        self.fist_cal = fist_val
+
+    def update(self, hand_landmarks, wrist_pos, now, process_this_frame=True):
+        """
+        Update hand closedness from MediaPipe hand landmarks.
+        hand_landmarks: list of 21 MediaPipe hand landmarks or None
+        wrist_pos: 3D wrist position from pose landmarks (for matching)
+        """
+        if hand_landmarks is not None and len(hand_landmarks) >= 21 and process_this_frame:
+            closedness = calculate_hand_closedness(hand_landmarks)
+            if closedness is not None:
+                self.last_valid_time = now
+                self.last_closedness = closedness
+
+                if self.was_tracking_lost:
+                    self.was_tracking_lost = False
+                    print(f"\n[HAND] {self.label} hand tracking resumed.")
+
+                self.tracking_active = True
+
+                # EMA smoothing for closedness
+                self.smoothed_closedness = (
+                    GRIPPER_SMOOTHING_ALPHA * closedness
+                    + (1.0 - GRIPPER_SMOOTHING_ALPHA) * self.smoothed_closedness
+                )
+
+                # Map to gripper position
+                target_pos = map_closedness_to_gripper(
+                    self.smoothed_closedness, self.open_cal, self.fist_cal
+                )
+                self.smoothed_gripper_pos = (
+                    GRIPPER_SMOOTHING_ALPHA * target_pos
+                    + (1.0 - GRIPPER_SMOOTHING_ALPHA) * self.smoothed_gripper_pos
+                )
+                return True
+
+        # Hand not detected this frame
+        if self.tracking_active and (now - self.last_valid_time > 0.5):
+            # Timeout - hold last position
+            self.tracking_active = False
+            self.was_tracking_lost = True
+            print(f"\n[HAND] {self.label} hand LOST - holding last gripper position.")
+        elif hand_landmarks is not None:
+            # Frame not processed (every-second-frame optimization) - keep last values
+            pass
+
+        return False
+
+    def get_gripper_targets(self, gripper_joints):
+        """Return dict of gripper joint targets."""
+        return {name: self.smoothed_gripper_pos for name in gripper_joints}
+
+    def reset(self):
+        self.smoothed_closedness = 0.0
+        self.smoothed_gripper_pos = GRIPPER_OPEN_POS
+
+
+class ArmTracker:
+    """Independent per-arm tracking state, freeze-on-loss, smooth resume ramp, and EMA smoothing."""
+
+    def __init__(self, label, arm_joints, default_hanging):
+        self.label = label
+        self.arm_joints = list(arm_joints)
+        self.default_hanging = dict(default_hanging)
+        self.pitch_joint = f"{label.lower()}_shoulder_pitch_joint"
+        self.unobservable = (
+            f"{label.lower()}_shoulder_yaw_joint",
+            f"{label.lower()}_wrist_roll_joint",
+        )
+        self.smoothed = dict(default_hanging)
+        self.prev_pitch = None
+        self.last_raw = None
+        self.last_valid_time = 0.0
+        self.tracking_active = False
+        self.was_tracking_lost = True
+        self.resume_counter = 0
+
+    def update(self, valid, mapped_targets, raw_angles, now):
+        if valid and mapped_targets is not None and raw_angles is not None:
+            self.last_valid_time = now
+            self.prev_pitch = raw_angles[self.pitch_joint]
+            self.last_raw = raw_angles
+
+            if self.was_tracking_lost:
+                self.was_tracking_lost = False
+                self.resume_counter = 0
+                print(f"\n[TRACKING] {self.label} arm resumed smoothly.")
+            self.tracking_active = True
+
+            if self.resume_counter < RESUME_RAMP_FRAMES:
+                self.resume_counter += 1
+                eff_alpha = BASE_SMOOTHING_ALPHA * (self.resume_counter / RESUME_RAMP_FRAMES)
+            else:
+                eff_alpha = BASE_SMOOTHING_ALPHA
+
+            for name in self.arm_joints:
+                if name in self.unobservable:
+                    self.smoothed[name] = 0.0
+                else:
+                    self.smoothed[name] = (
+                        eff_alpha * mapped_targets[name]
+                        + (1.0 - eff_alpha) * self.smoothed[name]
+                    )
+        else:
+            if self.tracking_active:
+                print(f"\n[TRACKING] {self.label} arm TRACKING LOST - freezing at last valid target.")
+            self.tracking_active = False
+            self.was_tracking_lost = True
+
+    def check_timeout(self, now, timeout_sec=0.5):
+        if self.tracking_active and (now - self.last_valid_time > timeout_sec):
+            self.tracking_active = False
+            self.was_tracking_lost = True
+            print(f"\n[TRACKING] {self.label} arm TRACKING LOST (timeout) - freezing.")
+            return True
+        return False
+
+    def reset(self):
+        self.smoothed = dict(self.default_hanging)
+        self.prev_pitch = 0.0
+
+
+class BilateralPoseTracker:
+    """Coordinates independent right- and left-arm pose tracking via map_pose_to_joints()."""
+
+    def __init__(self, joint_ranges):
+        self.joint_ranges = joint_ranges
+        self.right = ArmTracker("Right", RIGHT_ARM_JOINTS, DEFAULT_RIGHT_ARM_HANGING)
+        self.left = ArmTracker("Left", LEFT_ARM_JOINTS, DEFAULT_LEFT_ARM_HANGING)
+
+    def process_frame(self, world_landmarks, valid_right, valid_left, now, neutral_offsets=None):
+        has_right = bool(valid_right and world_landmarks is not None)
+        has_left = bool(valid_left and world_landmarks is not None)
+
+        mapped = None
+        raw_right = None
+        raw_left = None
+        if has_right or has_left:
+            mapped = map_pose_to_joints(
+                world_landmarks,
+                self.joint_ranges,
+                neutral_offsets=neutral_offsets,
+                prev_pitch=self.right.prev_pitch,
+                prev_left_pitch=self.left.prev_pitch,
+            )
+            if has_right:
+                raw_right = compute_raw_arm_angles(world_landmarks, prev_pitch=self.right.prev_pitch)
+            if has_left:
+                raw_left = compute_raw_left_arm_angles(world_landmarks, prev_pitch=self.left.prev_pitch)
+
+        self.right.update(has_right, mapped, raw_right, now)
+        self.left.update(has_left, mapped, raw_left, now)
+
+    def check_timeouts(self, now, timeout_sec=0.5):
+        r_timed_out = self.right.check_timeout(now, timeout_sec=timeout_sec)
+        l_timed_out = self.left.check_timeout(now, timeout_sec=timeout_sec)
+        return r_timed_out, l_timed_out
+
+    def reset_for_calibration(self):
+        self.right.reset()
+        self.left.reset()
+
+
+def _draw_arm_overlay(display_frame, image_landmarks, indices, valid, active_color):
+    """Draw arm skeleton segments and joints safely in the webcam display frame."""
+    h, w = display_frame.shape[:2]
+    color = active_color if valid else (0, 0, 255)
+    pts = []
+    for idx in indices:
+        lm = image_landmarks[idx]
+        if lm.x is None or lm.y is None or not (np.isfinite(lm.x) and np.isfinite(lm.y)):
+            pts.append(None)
+            continue
+        pt = (int(lm.x * w), int(lm.y * h))
+        pts.append(pt)
+    for i in range(len(pts) - 1):
+        if pts[i] is not None and pts[i + 1] is not None:
+            cv2.line(display_frame, pts[i], pts[i + 1], color, 4)
+    for pt in pts:
+        if pt is not None:
+            cv2.circle(display_frame, pt, 8, color, -1)
+
+
 def main(record_on_start=False):
     controller = G1RobotController()
-    smoothed_targets = dict(DEFAULT_RIGHT_ARM_HANGING)
-    controller.reset_to_standing_pose(right_arm_pose=smoothed_targets)
+    tracker = BilateralPoseTracker(controller.joint_ranges)
+    controller.reset_to_standing_pose(
+        right_arm_pose=tracker.right.smoothed,
+        left_arm_pose=tracker.left.smoothed,
+    )
 
     neutral_offsets = load_calibration()
     recorder = SessionRecorder()
@@ -241,7 +561,7 @@ def main(record_on_start=False):
         calibration_deadline = time.perf_counter() + CALIBRATION_TIMEOUT_SEC
         with hud_lock:
             hud_state["calibrating"] = True
-        print("\n[CALIBRATION] Hold your right arm naturally at your side. Waiting for a valid visible pose...")
+        print("\n[CALIBRATION] Hold BOTH arms naturally at your sides. Waiting for a valid visible pose...")
 
     def toggle_recording():
         if recorder.is_recording:
@@ -310,12 +630,12 @@ def main(record_on_start=False):
                 )
 
                 # Check visibility for both arms independently
-                valid_right = (
-                    image_landmarks is not None
-                    and world_landmarks is not None
-                    and check_landmark_visibility(image_landmarks, world_landmarks)
-                )
-                valid_left = valid_right  # same landmarks, check_landmark_visibility validates all 6 points
+                if image_landmarks is not None and world_landmarks is not None:
+                    valid_right, valid_left = check_bilateral_landmark_visibility(
+                        image_landmarks, world_landmarks
+                    )
+                else:
+                    valid_right, valid_left = False, False
 
                 if image_landmarks is not None:
                     drawing_utils.draw_landmarks(
@@ -323,19 +643,20 @@ def main(record_on_start=False):
                         image_landmarks,
                         connections=PoseLandmarksConnections.POSE_LANDMARKS,
                     )
-                    h, w = display_frame.shape[:2]
-                    # Draw right arm landmarks (green when tracking, red when lost)
-                    for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
-                        lm = image_landmarks[idx]
-                        x, y = int(lm.x * w), int(lm.y * h)
-                        color = (0, 255, 0) if valid_right else (0, 0, 255)
-                        cv2.circle(display_frame, (x, y), 10, color, -1)
-                    # Draw left arm landmarks (cyan when tracking, red when lost)
-                    for idx in (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST):
-                        lm = image_landmarks[idx]
-                        x, y = int(lm.x * w), int(lm.y * h)
-                        color = (255, 255, 0) if valid_left else (0, 0, 255)
-                        cv2.circle(display_frame, (x, y), 10, color, -1)
+                    _draw_arm_overlay(
+                        display_frame,
+                        image_landmarks,
+                        (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
+                        valid_right,
+                        (0, 255, 0),
+                    )
+                    _draw_arm_overlay(
+                        display_frame,
+                        image_landmarks,
+                        (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST),
+                        valid_left,
+                        (255, 255, 0),
+                    )
 
                 # Deliver latest frame status to control loop (drop stale item if full)
                 payload = (world_landmarks if (valid_right or valid_left) else None, valid_right, valid_left)
@@ -486,25 +807,8 @@ def main(record_on_start=False):
 
     # Bilateral tracking state
     last_print = 0.0
-    last_valid_right_time = 0.0
-    last_valid_left_time = 0.0
-    tracking_right_active = False
-    tracking_left_active = False
-    was_tracking_lost_right = True
-    was_tracking_lost_left = True
-    resume_counter_right = 0
-    resume_counter_left = 0
-    prev_pitch_right = None
-    prev_pitch_left = None
     last_world_landmarks = None
-    last_raw_right = None
-    last_raw_left = None
     last_record_time = 0.0
-
-    # Initial targets
-    smoothed_right = dict(DEFAULT_RIGHT_ARM_HANGING)
-    smoothed_left = dict(DEFAULT_LEFT_ARM_HANGING)
-    controller.reset_to_standing_pose(right_arm_pose=smoothed_right, left_arm_pose=smoothed_left)
 
     with mujoco.viewer.launch_passive(controller.model, controller.data, key_callback=key_callback) as viewer:
         viewer.cam.distance = 2.5
@@ -529,129 +833,45 @@ def main(record_on_start=False):
                 if world_landmarks is not None:
                     last_world_landmarks = world_landmarks
 
-                    if calibration_requested:
-                        # Calibration needs both arms visible
-                        if valid_right and valid_left:
-                            neutral_offsets = compute_calibration_offsets(world_landmarks)
-                            if save_calibration(neutral_offsets):
-                                print("[CALIBRATION] Success! Natural arms-at-side pose calibrated (both arms).")
-                            else:
-                                print("[CALIBRATION] Failed to write calibration file.")
-                            smoothed_right = dict(DEFAULT_RIGHT_ARM_HANGING)
-                            smoothed_left = dict(DEFAULT_LEFT_ARM_HANGING)
-                            prev_pitch_right = 0.0
-                            prev_pitch_left = 0.0
-                            calibration_requested = False
-                            with hud_lock:
-                                hud_state["calibrating"] = False
-                        # If only one arm visible during calibration, we wait for both
-
-                    # Right arm processing
-                    if valid_right:
-                        last_valid_right_time = now
-                        raw_right = compute_raw_arm_angles(world_landmarks, prev_pitch=prev_pitch_right)
-                        prev_pitch_right = raw_right["right_shoulder_pitch_joint"]
-                        last_raw_right = raw_right
-
-                        target_right = apply_calibration_and_limits(
-                            raw_right, controller.joint_ranges, neutral_offsets=neutral_offsets
-                        )
-
-                        if was_tracking_lost_right:
-                            was_tracking_lost_right = False
-                            resume_counter_right = 0
-                            print("\n[TRACKING] Right arm resumed smoothly.")
-                        tracking_right_active = True
-
-                        # Smooth resume ramp
-                        if resume_counter_right < RESUME_RAMP_FRAMES:
-                            resume_counter_right += 1
-                            eff_alpha_r = BASE_SMOOTHING_ALPHA * (resume_counter_right / RESUME_RAMP_FRAMES)
-                        else:
-                            eff_alpha_r = BASE_SMOOTHING_ALPHA
-
-                        for name in RIGHT_ARM_JOINTS:
-                            if name in ("right_shoulder_yaw_joint", "right_wrist_roll_joint"):
-                                smoothed_right[name] = 0.0
-                            else:
-                                smoothed_right[name] = (
-                                    eff_alpha_r * target_right[name]
-                                    + (1.0 - eff_alpha_r) * smoothed_right[name]
-                                )
-
-                        with hud_lock:
-                            hud_state["r_tracking_valid"] = True
-                            hud_state["r_pitch_deg"] = np.degrees(smoothed_right["right_shoulder_pitch_joint"])
-                            hud_state["r_roll_deg"] = np.degrees(smoothed_right["right_shoulder_roll_joint"])
-                            hud_state["r_elbow_deg"] = np.degrees(smoothed_right["right_elbow_joint"])
+                if calibration_requested and world_landmarks is not None and valid_right and valid_left:
+                    neutral_offsets = compute_calibration_offsets(world_landmarks)
+                    if save_calibration(neutral_offsets):
+                        print("[CALIBRATION] Success! Natural arms-at-side pose calibrated (both arms).")
                     else:
-                        if tracking_right_active:
-                            print("\n[TRACKING] Right arm TRACKING LOST - freezing at last valid target.")
-                        tracking_right_active = False
-                        was_tracking_lost_right = True
-                        with hud_lock:
-                            hud_state["r_tracking_valid"] = False
+                        print("[CALIBRATION] Failed to write calibration file.")
+                    tracker.reset_for_calibration()
+                    calibration_requested = False
+                    with hud_lock:
+                        hud_state["calibrating"] = False
+                else:
+                    tracker.process_frame(
+                        world_landmarks,
+                        valid_right,
+                        valid_left,
+                        now,
+                        neutral_offsets=neutral_offsets,
+                    )
 
-                    # Left arm processing
-                    if valid_left:
-                        last_valid_left_time = now
-                        raw_left = compute_raw_left_arm_angles(world_landmarks, prev_pitch=prev_pitch_left)
-                        prev_pitch_left = raw_left["left_shoulder_pitch_joint"]
-                        last_raw_left = raw_left
-
-                        target_left = apply_calibration_and_limits(
-                            raw_left, controller.joint_ranges, neutral_offsets=neutral_offsets
-                        )
-
-                        if was_tracking_lost_left:
-                            was_tracking_lost_left = False
-                            resume_counter_left = 0
-                            print("\n[TRACKING] Left arm resumed smoothly.")
-                        tracking_left_active = True
-
-                        # Smooth resume ramp
-                        if resume_counter_left < RESUME_RAMP_FRAMES:
-                            resume_counter_left += 1
-                            eff_alpha_l = BASE_SMOOTHING_ALPHA * (resume_counter_left / RESUME_RAMP_FRAMES)
-                        else:
-                            eff_alpha_l = BASE_SMOOTHING_ALPHA
-
-                        for name in LEFT_ARM_JOINTS:
-                            if name in ("left_shoulder_yaw_joint", "left_wrist_roll_joint"):
-                                smoothed_left[name] = 0.0
-                            else:
-                                smoothed_left[name] = (
-                                    eff_alpha_l * target_left[name]
-                                    + (1.0 - eff_alpha_l) * smoothed_left[name]
-                                )
-
-                        with hud_lock:
-                            hud_state["l_tracking_valid"] = True
-                            hud_state["l_pitch_deg"] = np.degrees(smoothed_left["left_shoulder_pitch_joint"])
-                            hud_state["l_roll_deg"] = np.degrees(smoothed_left["left_shoulder_roll_joint"])
-                            hud_state["l_elbow_deg"] = np.degrees(smoothed_left["left_elbow_joint"])
-                    else:
-                        if tracking_left_active:
-                            print("\n[TRACKING] Left arm TRACKING LOST - freezing at last valid target.")
-                        tracking_left_active = False
-                        was_tracking_lost_left = True
-                        with hud_lock:
-                            hud_state["l_tracking_valid"] = False
-
-            # Also treat stale vision stream (>0.5s without valid landmarks) as tracking lost
-            if tracking_right_active and (now - last_valid_right_time > 0.5):
-                tracking_right_active = False
-                was_tracking_lost_right = True
-                print("\n[TRACKING] Right arm TRACKING LOST (timeout) - freezing.")
                 with hud_lock:
-                    hud_state["r_tracking_valid"] = False
+                    hud_state["r_tracking_valid"] = tracker.right.tracking_active
+                    hud_state["l_tracking_valid"] = tracker.left.tracking_active
+                    if tracker.right.tracking_active:
+                        hud_state["r_pitch_deg"] = np.degrees(tracker.right.smoothed["right_shoulder_pitch_joint"])
+                        hud_state["r_roll_deg"] = np.degrees(tracker.right.smoothed["right_shoulder_roll_joint"])
+                        hud_state["r_elbow_deg"] = np.degrees(tracker.right.smoothed["right_elbow_joint"])
+                    if tracker.left.tracking_active:
+                        hud_state["l_pitch_deg"] = np.degrees(tracker.left.smoothed["left_shoulder_pitch_joint"])
+                        hud_state["l_roll_deg"] = np.degrees(tracker.left.smoothed["left_shoulder_roll_joint"])
+                        hud_state["l_elbow_deg"] = np.degrees(tracker.left.smoothed["left_elbow_joint"])
 
-            if tracking_left_active and (now - last_valid_left_time > 0.5):
-                tracking_left_active = False
-                was_tracking_lost_left = True
-                print("\n[TRACKING] Left arm TRACKING LOST (timeout) - freezing.")
+            # Also treat stale vision stream (>0.5s without valid landmarks) as tracking lost per arm
+            r_timed_out, l_timed_out = tracker.check_timeouts(now, timeout_sec=0.5)
+            if r_timed_out or l_timed_out:
                 with hud_lock:
-                    hud_state["l_tracking_valid"] = False
+                    if r_timed_out:
+                        hud_state["r_tracking_valid"] = False
+                    if l_timed_out:
+                        hud_state["l_tracking_valid"] = False
 
             # Handle calibration timeout if no valid pose arrived
             if calibration_requested and now > calibration_deadline:
@@ -664,25 +884,29 @@ def main(record_on_start=False):
                 )
 
             # Step physics (controls both arms + stabilizes legs, waist)
-            controller.step(smoothed_right, smoothed_left)
+            controller.step(tracker.right.smoothed, tracker.left.smoothed)
             viewer.sync()
 
             # Log CSV at ~30 Hz when recording is enabled
             if recorder.is_recording and (now - last_record_time >= 1.0 / 30.0):
                 recorder.log_frame(
-                    last_world_landmarks, last_raw_right, last_raw_left,
-                    smoothed_right, smoothed_left,
-                    tracking_right_active, tracking_left_active
+                    last_world_landmarks,
+                    tracker.right.last_raw,
+                    tracker.left.last_raw,
+                    tracker.right.smoothed,
+                    tracker.left.smoothed,
+                    tracker.right.tracking_active,
+                    tracker.left.tracking_active,
                 )
                 last_record_time = now
 
             if now - last_print > 0.1:
-                r_tag = "TRACKING" if tracking_right_active else "LOST"
-                l_tag = "TRACKING" if tracking_left_active else "LOST"
+                r_tag = "TRACKING" if tracker.right.tracking_active else "LOST"
+                l_tag = "TRACKING" if tracker.left.tracking_active else "LOST"
                 print(
                     f"\r[R:{r_tag:8s} L:{l_tag:8s}] "
-                    f"R: pitch={smoothed_right['right_shoulder_pitch_joint']:+.3f} roll={smoothed_right['right_shoulder_roll_joint']:+.3f} elbow={smoothed_right['right_elbow_joint']:+.3f} "
-                    f"L: pitch={smoothed_left['left_shoulder_pitch_joint']:+.3f} roll={smoothed_left['left_shoulder_roll_joint']:+.3f} elbow={smoothed_left['left_elbow_joint']:+.3f}",
+                    f"R: pitch={tracker.right.smoothed['right_shoulder_pitch_joint']:+.3f} roll={tracker.right.smoothed['right_shoulder_roll_joint']:+.3f} elbow={tracker.right.smoothed['right_elbow_joint']:+.3f} "
+                    f"L: pitch={tracker.left.smoothed['left_shoulder_pitch_joint']:+.3f} roll={tracker.left.smoothed['left_shoulder_roll_joint']:+.3f} elbow={tracker.left.smoothed['left_elbow_joint']:+.3f}",
                     end="",
                     flush=True,
                 )

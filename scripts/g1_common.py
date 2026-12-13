@@ -33,7 +33,38 @@ LEFT_SHOULDER = 12
 LEFT_ELBOW = 14
 LEFT_WRIST = 16
 
+# MediaPipe Hand Landmarker landmark indices (21 landmarks per hand)
+# Wrist = 0, Thumb tip = 4, Index tip = 8, Middle tip = 12, Ring tip = 16, Pinky tip = 20
+HAND_WRIST = 0
+HAND_THUMB_TIP = 4
+HAND_INDEX_TIP = 8
+HAND_MIDDLE_TIP = 12
+HAND_RING_TIP = 16
+HAND_PINKY_TIP = 20
+HAND_THUMB_CMC = 1  # Carpometacarpal joint (palm base)
+HAND_INDEX_MCP = 5  # Metacarpophalangeal joint
+HAND_MIDDLE_MCP = 9
+HAND_RING_MCP = 13
+HAND_PINKY_MCP = 17
+
 MIN_VECTOR_NORM = 1e-4
+
+# ===================== HAND TRACKING CONSTANTS =====================
+# Hand model path and URL
+HAND_LANDMARKER_MODEL_PATH = os.path.join(SCRIPTS_DIR, "hand_landmarker.task")
+HAND_LANDMARKER_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/latest/hand_landmarker.task"
+)
+
+# Hand closedness calibration defaults
+DEFAULT_HAND_CALIBRATION = {
+    "right_open": 0.15,
+    "right_fist": 0.85,
+    "left_open": 0.15,
+    "left_fist": 0.85,
+}
+HAND_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "hand_calibration.json")
 
 # ===================== G1 JOINT DEFINITIONS =====================
 RIGHT_ARM_JOINTS = [
@@ -274,6 +305,163 @@ def ensure_pose_landmarker_model(model_path=MEDIAPIPE_MODEL_PATH):
         ) from exc
 
 
+def ensure_hand_landmarker_model(model_path=HAND_LANDMARKER_MODEL_PATH):
+    """Return absolute path to the MediaPipe hand landmarker model, downloading if missing."""
+    abs_path = os.path.abspath(model_path)
+    if os.path.exists(abs_path) and os.path.getsize(abs_path) > 0:
+        return abs_path
+
+    tmp_path = f"{abs_path}.tmp"
+    try:
+        parent_dir = os.path.dirname(abs_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        print(f"Downloading MediaPipe hand model to: {abs_path}")
+        urllib.request.urlretrieve(HAND_LANDMARKER_MODEL_URL, tmp_path)
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError("Downloaded hand model file is empty.")
+        os.replace(tmp_path, abs_path)
+        print("MediaPipe hand model downloaded.")
+        return abs_path
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise RuntimeError(
+            f"MediaPipe hand model unavailable at '{abs_path}' and download failed: {exc}"
+        ) from exc
+
+
+def calculate_hand_closedness(hand_landmarks):
+    """
+    Calculate normalized hand closedness from MediaPipe hand landmarks.
+
+    Uses fingertip-to-wrist distances relative to palm size (MCP-to-wrist).
+    Returns value in [0, 1] where 0 = fully open, 1 = fully closed (fist).
+
+    Normalized to be stable across different camera distances.
+    """
+    if hand_landmarks is None or len(hand_landmarks) < 21:
+        return None
+
+    # Get wrist position
+    wrist = np.array([hand_landmarks[HAND_WRIST].x, hand_landmarks[HAND_WRIST].y, hand_landmarks[HAND_WRIST].z])
+
+    # Get MCP positions (palm size reference)
+    mcps = np.array([
+        [hand_landmarks[HAND_INDEX_MCP].x, hand_landmarks[HAND_INDEX_MCP].y, hand_landmarks[HAND_INDEX_MCP].z],
+        [hand_landmarks[HAND_MIDDLE_MCP].x, hand_landmarks[HAND_MIDDLE_MCP].y, hand_landmarks[HAND_MIDDLE_MCP].z],
+        [hand_landmarks[HAND_RING_MCP].x, hand_landmarks[HAND_RING_MCP].y, hand_landmarks[HAND_RING_MCP].z],
+        [hand_landmarks[HAND_PINKY_MCP].x, hand_landmarks[HAND_PINKY_MCP].y, hand_landmarks[HAND_PINKY_MCP].z],
+    ])
+
+    # Get fingertip positions
+    tips = np.array([
+        [hand_landmarks[HAND_THUMB_TIP].x, hand_landmarks[HAND_THUMB_TIP].y, hand_landmarks[HAND_THUMB_TIP].z],
+        [hand_landmarks[HAND_INDEX_TIP].x, hand_landmarks[HAND_INDEX_TIP].y, hand_landmarks[HAND_INDEX_TIP].z],
+        [hand_landmarks[HAND_MIDDLE_TIP].x, hand_landmarks[HAND_MIDDLE_TIP].y, hand_landmarks[HAND_MIDDLE_TIP].z],
+        [hand_landmarks[HAND_RING_TIP].x, hand_landmarks[HAND_RING_TIP].y, hand_landmarks[HAND_RING_TIP].z],
+        [hand_landmarks[HAND_PINKY_TIP].x, hand_landmarks[HAND_PINKY_TIP].y, hand_landmarks[HAND_PINKY_TIP].z],
+    ])
+
+    # Calculate palm size (average MCP-to-wrist distance)
+    palm_distances = np.linalg.norm(mcps - wrist, axis=1)
+    palm_size = float(np.mean(palm_distances))
+
+    if palm_size < MIN_VECTOR_NORM:
+        return None
+
+    # Calculate fingertip-to-wrist distances
+    tip_distances = np.linalg.norm(tips - wrist, axis=1)
+
+    # Normalize by palm size
+    normalized_distances = tip_distances / palm_size
+
+    # Closedness: 1 - normalized_distance (so closed fist = small distance = high closedness)
+    # Average across all 5 fingertips
+    closedness = 1.0 - float(np.mean(normalized_distances))
+
+    # Clamp to [0, 1]
+    return float(np.clip(closedness, 0.0, 1.0))
+
+
+def map_closedness_to_gripper(closedness, open_cal, fist_cal):
+    """
+    Map normalized closedness [0, 1] to gripper joint position.
+
+    Uses calibration values: open_cal = closedness at open hand, fist_cal = closedness at fist.
+    Returns position in [GRIPPER_CLOSED_POS, GRIPPER_OPEN_POS].
+    """
+    if closedness is None or open_cal is None or fist_cal is None:
+        return GRIPPER_OPEN_POS
+
+    # Normalize closedness to [0, 1] based on calibration
+    if fist_cal <= open_cal:
+        # Invalid calibration, default to open
+        return GRIPPER_OPEN_POS
+
+    norm_closedness = (closedness - open_cal) / (fist_cal - open_cal)
+    norm_closedness = float(np.clip(norm_closedness, 0.0, 1.0))
+
+    # Map to gripper range (closed = negative, open = positive)
+    return float(GRIPPER_CLOSED_POS + norm_closedness * (GRIPPER_OPEN_POS - GRIPPER_CLOSED_POS))
+
+
+def load_hand_calibration(calibration_file=HAND_CALIBRATION_FILE):
+    """Load hand closedness calibration from JSON."""
+    defaults = dict(DEFAULT_HAND_CALIBRATION)
+    if not os.path.exists(calibration_file):
+        print(f"[HAND CALIBRATION] No calibration file at {calibration_file}; using defaults.")
+        return defaults
+
+    try:
+        with open(calibration_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Calibration JSON root must be an object/dict")
+
+        for key in DEFAULT_HAND_CALIBRATION:
+            if key in data:
+                val = float(data[key])
+                if not np.isfinite(val):
+                    raise ValueError(f"Non-finite value for {key}: {val}")
+                defaults[key] = val
+
+        print(f"[HAND CALIBRATION] Loaded from {calibration_file}")
+        for key, val in defaults.items():
+            print(f"  {key}: {val:.3f}")
+        return defaults
+    except Exception as exc:
+        print(f"[HAND CALIBRATION] Invalid file at {calibration_file} ({exc}); using defaults.")
+        return dict(DEFAULT_HAND_CALIBRATION)
+
+
+def save_hand_calibration(calibration, calibration_file=HAND_CALIBRATION_FILE):
+    """Save hand closedness calibration to JSON."""
+    clean_cal = dict(DEFAULT_HAND_CALIBRATION)
+    for key in DEFAULT_HAND_CALIBRATION:
+        val = float(calibration.get(key, DEFAULT_HAND_CALIBRATION[key]))
+        if not np.isfinite(val):
+            print(f"[HAND CALIBRATION] Failed to save: non-finite value for {key}")
+            return False
+        clean_cal[key] = val
+
+    try:
+        abs_file = os.path.abspath(calibration_file)
+        os.makedirs(os.path.dirname(abs_file), exist_ok=True)
+        with open(abs_file, "w", encoding="utf-8") as f:
+            json.dump(clean_cal, f, indent=2)
+        print(f"[HAND CALIBRATION] Saved to {abs_file}")
+        for key, val in clean_cal.items():
+            print(f"  {key}: {val:.3f}")
+        return True
+    except Exception as exc:
+        print(f"[HAND CALIBRATION] Failed to save: {exc}")
+        return False
+
+
 # ===================== MUJOCO ROBOT CONTROLLER =====================
 class G1RobotController:
     """Loads the fixed-base G1 MJCF model and provides PD control + standing stabilization."""
@@ -424,12 +612,16 @@ def get_landmark_3d(landmarks, idx):
     return np.array([float(lm.x), float(lm.y), float(lm.z)], dtype=float)
 
 
-def are_arm_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
+def are_arm_vectors_valid(
+    landmarks,
+    min_norm=MIN_VECTOR_NORM,
+    indices=(RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
+):
     """Return True if shoulder, elbow, wrist exist, are finite, and have non-zero segments."""
-    if landmarks is None or len(landmarks) <= RIGHT_WRIST:
+    if landmarks is None or len(landmarks) <= max(indices):
         return False
     pts = []
-    for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+    for idx in indices:
         lm = landmarks[idx]
         if lm.x is None or lm.y is None or lm.z is None:
             return False
@@ -442,16 +634,31 @@ def are_arm_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
     return float(np.linalg.norm(se)) >= min_norm and float(np.linalg.norm(ew)) >= min_norm
 
 
-def check_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.5):
-    """Validate visibility and geometry of right-arm landmarks.
+def are_left_arm_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
+    """Return True if left shoulder, elbow, wrist exist, are finite, and have non-zero segments."""
+    return are_arm_vectors_valid(
+        landmarks,
+        min_norm=min_norm,
+        indices=(LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST),
+    )
 
+
+def check_landmark_visibility(
+    image_landmarks,
+    world_landmarks=None,
+    min_visibility=0.5,
+    indices=(RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
+):
+    """Validate visibility and geometry of arm landmarks for the given landmark indices.
+
+    Defaults to the right arm for Part 1 compatibility.
     Image landmarks provide reliable visibility scores; world landmarks provide
     3D metric coordinates when available.
     """
-    if image_landmarks is None or len(image_landmarks) <= RIGHT_WRIST:
+    if image_landmarks is None or len(image_landmarks) <= max(indices):
         return False
 
-    for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+    for idx in indices:
         lm = image_landmarks[idx]
         vis = getattr(lm, "visibility", None)
         if vis is None or not np.isfinite(vis) or vis <= min_visibility:
@@ -460,18 +667,46 @@ def check_landmark_visibility(image_landmarks, world_landmarks=None, min_visibil
             return False
 
     if world_landmarks is not None:
-        if not are_arm_vectors_valid(world_landmarks):
+        if not are_arm_vectors_valid(world_landmarks, indices=indices):
             return False
-        for idx in (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST):
+        for idx in indices:
             wlm = world_landmarks[idx]
             wvis = getattr(wlm, "visibility", None)
             if wvis is not None and (not np.isfinite(wvis) or wvis <= min_visibility):
                 return False
     else:
-        if not are_arm_vectors_valid(image_landmarks):
+        if not are_arm_vectors_valid(image_landmarks, indices=indices):
             return False
 
     return True
+
+
+def check_right_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.5):
+    """Validate visibility and 3D geometry of right-arm landmarks."""
+    return check_landmark_visibility(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        min_visibility=min_visibility,
+        indices=(RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
+    )
+
+
+def check_left_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.5):
+    """Validate visibility and 3D geometry of left-arm landmarks."""
+    return check_landmark_visibility(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        min_visibility=min_visibility,
+        indices=(LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST),
+    )
+
+
+def check_bilateral_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.5):
+    """Return (valid_right, valid_left) independently for right and left arms."""
+    return (
+        check_right_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
+        check_left_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
+    )
 
 
 def mp_to_robot_vector(v_mp):

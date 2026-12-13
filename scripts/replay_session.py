@@ -10,6 +10,7 @@ import sys
 import time
 
 import mujoco.viewer
+import numpy as np
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -38,6 +39,17 @@ def list_recordings(recordings_dir=RECORDINGS_DIR):
     if not os.path.isdir(recordings_dir):
         return []
     return sorted(glob.glob(os.path.join(recordings_dir, "*.csv")))
+
+
+def _safe_float(val, default=None):
+    """Convert string to float, returning default for NaN, Inf, or malformed values."""
+    try:
+        f = float(val)
+        if not np.isfinite(f):
+            return default
+        return f
+    except (ValueError, TypeError):
+        return default
 
 
 def load_recording(csv_path):
@@ -76,26 +88,54 @@ def load_recording(csv_path):
         if is_bilateral and not required_left.issubset(set(fieldnames)):
             raise ValueError(f"CSV missing required left arm columns: {sorted(required_left)}")
 
+        # Track last valid targets per arm for holding during tracking loss
+        last_valid_right = None
+        last_valid_left = None
+
         for row in reader:
+            # Parse right arm targets with NaN/Inf safety
             right_targets = {
-                "right_shoulder_pitch_joint": float(row["target_right_shoulder_pitch_rad"]),
-                "right_shoulder_roll_joint": float(row["target_right_shoulder_roll_rad"]),
-                "right_shoulder_yaw_joint": float(row["target_right_shoulder_yaw_rad"]),
-                "right_elbow_joint": float(row["target_right_elbow_rad"]),
-                "right_wrist_roll_joint": float(row["target_right_wrist_roll_rad"]),
+                "right_shoulder_pitch_joint": _safe_float(row["target_right_shoulder_pitch_rad"]),
+                "right_shoulder_roll_joint": _safe_float(row["target_right_shoulder_roll_rad"]),
+                "right_shoulder_yaw_joint": _safe_float(row["target_right_shoulder_yaw_rad"]),
+                "right_elbow_joint": _safe_float(row["target_right_elbow_rad"]),
+                "right_wrist_roll_joint": _safe_float(row["target_right_wrist_roll_rad"]),
             }
 
+            # Parse left arm targets
             if is_bilateral:
                 left_targets = {
-                    "left_shoulder_pitch_joint": float(row["target_left_shoulder_pitch_rad"]),
-                    "left_shoulder_roll_joint": float(row["target_left_shoulder_roll_rad"]),
-                    "left_shoulder_yaw_joint": float(row["target_left_shoulder_yaw_rad"]),
-                    "left_elbow_joint": float(row["target_left_elbow_rad"]),
-                    "left_wrist_roll_joint": float(row["target_left_wrist_roll_rad"]),
+                    "left_shoulder_pitch_joint": _safe_float(row["target_left_shoulder_pitch_rad"]),
+                    "left_shoulder_roll_joint": _safe_float(row["target_left_shoulder_roll_rad"]),
+                    "left_shoulder_yaw_joint": _safe_float(row["target_left_shoulder_yaw_rad"]),
+                    "left_elbow_joint": _safe_float(row["target_left_elbow_rad"]),
+                    "left_wrist_roll_joint": _safe_float(row["target_left_wrist_roll_rad"]),
                 }
             else:
                 # Part 1 format: left arm stays at neutral
                 left_targets = {name: 0.0 for name in LEFT_ARM_JOINTS}
+
+            # Check if targets have any NaN/Inf - if so, use last valid for that arm
+            right_has_invalid = any(v is None or not np.isfinite(v) for v in right_targets.values())
+            left_has_invalid = any(v is None or not np.isfinite(v) for v in left_targets.values())
+
+            if right_has_invalid and last_valid_right is not None:
+                right_targets = dict(last_valid_right)
+            elif right_has_invalid and last_valid_right is None:
+                # No previous valid - use safe neutral standing for right arm
+                right_targets = {name: 0.0 for name in RIGHT_ARM_JOINTS}
+
+            if left_has_invalid and last_valid_left is not None:
+                left_targets = dict(last_valid_left)
+            elif left_has_invalid and last_valid_left is None:
+                # No previous valid - use safe neutral standing for left arm
+                left_targets = {name: 0.0 for name in LEFT_ARM_JOINTS}
+
+            # Update last valid if current targets are valid
+            if not right_has_invalid:
+                last_valid_right = dict(right_targets)
+            if not left_has_invalid:
+                last_valid_left = dict(left_targets)
 
             # Tracking status: bilateral format has separate statuses
             tracking_right = row.get("right_tracking_status", row.get("tracking_status", "unknown"))
@@ -114,6 +154,18 @@ def load_recording(csv_path):
     return frames
 
 
+def _validate_targets(targets, arm_joints, label):
+    """Validate targets dict - replace any NaN/Inf with 0.0 as last resort."""
+    validated = {}
+    for name in arm_joints:
+        val = targets.get(name, 0.0)
+        if val is None or not np.isfinite(val):
+            validated[name] = 0.0
+        else:
+            validated[name] = val
+    return validated
+
+
 def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
     """Replay recorded bilateral arm targets in MuJoCo."""
     if speed <= 0:
@@ -122,7 +174,7 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
     frames = load_recording(csv_path)
     controller = G1RobotController()
 
-    # Initialize with first frame's targets
+    # Initialize with first frame's targets (already validated by load_recording)
     right_init = frames[0]["right_targets"]
     left_init = frames[0]["left_targets"]
     controller.reset_to_standing_pose(right_arm_pose=right_init, left_arm_pose=left_init)
@@ -140,7 +192,10 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             target_ts = t0 + step * sim_dt * speed
             while idx + 1 < len(frames) and frames[idx + 1]["timestamp"] <= target_ts:
                 idx += 1
-            controller.step(frames[idx]["right_targets"], frames[idx]["left_targets"])
+            # Final defensive validation before sending to controller
+            right_tgt = _validate_targets(frames[idx]["right_targets"], RIGHT_ARM_JOINTS, "right")
+            left_tgt = _validate_targets(frames[idx]["left_targets"], LEFT_ARM_JOINTS, "left")
+            controller.step(right_tgt, left_tgt)
         final_right = {
             name: float(controller.data.qpos[controller.qpos_indices[name]])
             for name in RIGHT_ARM_JOINTS
@@ -178,13 +233,18 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             while idx + 1 < len(frames) and frames[idx + 1]["timestamp"] <= target_ts:
                 idx += 1
 
-            controller.step(frames[idx]["right_targets"], frames[idx]["left_targets"])
+            # Final defensive validation before sending to controller
+            right_tgt = _validate_targets(frames[idx]["right_targets"], RIGHT_ARM_JOINTS, "right")
+            left_tgt = _validate_targets(frames[idx]["left_targets"], LEFT_ARM_JOINTS, "left")
+            controller.step(right_tgt, left_tgt)
             viewer.sync()
 
             if idx >= len(frames) - 1 and elapsed > duration + 1.0:
                 print("\nReplay finished. Press ESC or close the viewer window to exit.")
+                final_right = _validate_targets(frames[-1]["right_targets"], RIGHT_ARM_JOINTS, "right")
+                final_left = _validate_targets(frames[-1]["left_targets"], LEFT_ARM_JOINTS, "left")
                 while viewer.is_running() and running:
-                    controller.step(frames[-1]["right_targets"], frames[-1]["left_targets"])
+                    controller.step(final_right, final_left)
                     viewer.sync()
                     time.sleep(0.01)
                 break
