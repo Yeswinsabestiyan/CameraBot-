@@ -33,6 +33,10 @@ LEFT_SHOULDER = 12
 LEFT_ELBOW = 14
 LEFT_WRIST = 16
 
+# MediaPipe hip landmarks for waist tracking (mirrored webcam swaps anatomical L/R like shoulders)
+RIGHT_HIP = 23
+LEFT_HIP = 24
+
 # MediaPipe Hand Landmarker landmark indices (21 landmarks per hand)
 # Wrist = 0, Thumb tip = 4, Index tip = 8, Middle tip = 12, Ring tip = 16, Pinky tip = 20
 HAND_WRIST = 0
@@ -65,6 +69,10 @@ DEFAULT_HAND_CALIBRATION = {
     "left_fist": 0.85,
 }
 HAND_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "hand_calibration.json")
+
+# Waist calibration defaults
+DEFAULT_WAIST_CALIBRATION = {"neutral_waist_yaw": 0.0}
+WAIST_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "waist_calibration.json")
 
 # ===================== G1 JOINT DEFINITIONS =====================
 RIGHT_ARM_JOINTS = [
@@ -103,6 +111,15 @@ LEFT_CONTROL_JOINTS = LEFT_ARM_JOINTS + LEFT_GRIPPER_JOINTS
 
 # All controllable joints (both arms + grippers)
 ALL_CONTROL_JOINTS = RIGHT_CONTROL_JOINTS + LEFT_CONTROL_JOINTS
+
+# Waist yaw joint
+WAIST_YAW_JOINT = "waist_yaw_joint"
+
+# Waist tracking constants
+WAIST_YAW_LIMIT = 1.0          # Conservative limit (MJCF allows ±2.618)
+WAIST_DEADBAND = 0.05          # rad (~3 deg)
+WAIST_EMA_ALPHA = 0.25         # Smoothing factor
+WAIST_MAX_SPEED = 2.0          # rad/s maximum angular speed
 
 # In g1_23dof.xml, at right_elbow_joint == 0.0 the forearm points forward (+X)
 # at an interior angle of ~100.6 deg (1.756 rad) from the upper arm.
@@ -466,6 +483,220 @@ def save_hand_calibration(calibration, calibration_file=HAND_CALIBRATION_FILE):
         return False
 
 
+# ===================== WAIST TRACKING =====================
+def normalize_angle(angle):
+    """Normalize angle to [-pi, pi]."""
+    return float(np.arctan2(np.sin(angle), np.cos(angle)))
+
+
+def compute_waist_yaw_from_landmarks(world_landmarks, min_visibility=0.5):
+    """
+    Compute torso yaw (twist) from MediaPipe world landmarks.
+
+    Uses shoulder line (landmarks 11, 12) and hip line (landmarks 23, 24).
+    Returns torso twist in radians (shoulder_angle - hip_angle), normalized to [-pi, pi],
+    matching MuJoCo waist_yaw_joint (+Z up: positive = torso rotated left / CCW from above).
+    Returns None if landmarks are missing, invisible, or collinear/degenerate.
+    """
+    if world_landmarks is None or len(world_landmarks) < 33:
+        return None
+
+    # Get shoulder and hip landmarks
+    # Note: webcam frame is horizontally mirrored (cv2.flip(frame, 1)):
+    #   landmark 11 = user's right shoulder, landmark 12 = user's left shoulder
+    #   landmark 23 = user's right hip,      landmark 24 = user's left hip
+    lm_r_shoulder = world_landmarks[RIGHT_SHOULDER]   # 11
+    lm_l_shoulder = world_landmarks[LEFT_SHOULDER]    # 12
+    lm_r_hip = world_landmarks[RIGHT_HIP]             # 23
+    lm_l_hip = world_landmarks[LEFT_HIP]              # 24
+
+    # Check visibility
+    for lm in (lm_r_shoulder, lm_l_shoulder, lm_l_hip, lm_r_hip):
+        vis = getattr(lm, "visibility", None)
+        if vis is None or not np.isfinite(vis) or vis < min_visibility:
+            return None
+        if lm.x is None or lm.y is None or lm.z is None:
+            return None
+        if not (np.isfinite(lm.x) and np.isfinite(lm.y) and np.isfinite(lm.z)):
+            return None
+
+    # Vectors pointing from user's left side to user's right side (+X_mp at neutral)
+    shoulder_vec = np.array([
+        lm_r_shoulder.x - lm_l_shoulder.x,
+        lm_r_shoulder.y - lm_l_shoulder.y,
+        lm_r_shoulder.z - lm_l_shoulder.z,
+    ], dtype=float)
+
+    hip_vec = np.array([
+        lm_r_hip.x - lm_l_hip.x,
+        lm_r_hip.y - lm_l_hip.y,
+        lm_r_hip.z - lm_l_hip.z,
+    ], dtype=float)
+
+    # Check for near-zero vectors in horizontal X-Z plane
+    shoulder_norm = float(np.linalg.norm([shoulder_vec[0], shoulder_vec[2]]))
+    hip_norm = float(np.linalg.norm([hip_vec[0], hip_vec[2]]))
+    if shoulder_norm < MIN_VECTOR_NORM or hip_norm < MIN_VECTOR_NORM:
+        return None
+
+    # Mirrored MediaPipe world frame (matches mp_to_robot_vector):
+    #   +x_mp: user's right side, +y_mp: down, -z_mp: forward toward camera (+z_mp away)
+    # Turning left (+Z_robot) moves right side forward (-z_mp) and left side back (+z_mp),
+    # so atan2(-vec_z, vec_x) gives positive yaw for left turn and negative yaw for right turn.
+    shoulder_angle = float(np.arctan2(-shoulder_vec[2], shoulder_vec[0]))
+    hip_angle = float(np.arctan2(-hip_vec[2], hip_vec[0]))
+
+    twist = normalize_angle(shoulder_angle - hip_angle)
+    return twist
+
+
+def load_waist_calibration(calibration_file=WAIST_CALIBRATION_FILE):
+    """Load waist neutral pose calibration from JSON."""
+    defaults = dict(DEFAULT_WAIST_CALIBRATION)
+    if not os.path.exists(calibration_file):
+        print(f"[WAIST CALIBRATION] No calibration file at {calibration_file}; using defaults.")
+        return defaults
+
+    try:
+        with open(calibration_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Calibration JSON root must be an object/dict")
+
+        for key in DEFAULT_WAIST_CALIBRATION:
+            if key in data:
+                val = float(data[key])
+                if not np.isfinite(val):
+                    raise ValueError(f"Non-finite value for {key}: {val}")
+                defaults[key] = val
+
+        print(f"[WAIST CALIBRATION] Loaded from {calibration_file}")
+        for key, val in defaults.items():
+            print(f"  {key}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
+        return defaults
+    except Exception as exc:
+        print(f"[WAIST CALIBRATION] Invalid file at {calibration_file} ({exc}); using defaults.")
+        return dict(DEFAULT_WAIST_CALIBRATION)
+
+
+def save_waist_calibration(calibration, calibration_file=WAIST_CALIBRATION_FILE):
+    """Save waist neutral pose calibration to JSON."""
+    clean_cal = dict(DEFAULT_WAIST_CALIBRATION)
+    for key in DEFAULT_WAIST_CALIBRATION:
+        val = float(calibration.get(key, DEFAULT_WAIST_CALIBRATION[key]))
+        if not np.isfinite(val):
+            print(f"[WAIST CALIBRATION] Failed to save: non-finite value for {key}")
+            return False
+        clean_cal[key] = val
+
+    try:
+        abs_file = os.path.abspath(calibration_file)
+        os.makedirs(os.path.dirname(abs_file), exist_ok=True)
+        with open(abs_file, "w", encoding="utf-8") as f:
+            json.dump(clean_cal, f, indent=2)
+        print(f"[WAIST CALIBRATION] Saved to {abs_file}")
+        for key, val in clean_cal.items():
+            print(f"  {key}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
+        return True
+    except Exception as exc:
+        print(f"[WAIST CALIBRATION] Failed to save: {exc}")
+        return False
+
+
+class WaistTracker:
+    """Independent waist yaw tracking with smoothing, deadband, limits, and hold-on-loss."""
+
+    def __init__(self, neutral_offset=0.0, limit=WAIST_YAW_LIMIT, deadband=WAIST_DEADBAND,
+                 ema_alpha=WAIST_EMA_ALPHA, max_speed=WAIST_MAX_SPEED):
+        self.neutral_offset = float(neutral_offset)
+        self.limit = float(limit)
+        self.deadband = float(deadband)
+        self.ema_alpha = float(ema_alpha)
+        self.max_speed = float(max_speed)
+
+        self.smoothed_target = 0.0  # Relative to neutral (0 = neutral pose)
+        self.last_valid_time = 0.0
+        self.tracking_active = False
+        self.was_tracking_lost = True
+        self.prev_twist = 0.0
+        self.prev_time = 0.0
+
+    def update(self, raw_twist, now, valid):
+        """
+        Update waist tracker with new raw twist measurement.
+
+        Args:
+            raw_twist: Raw torso twist from compute_waist_yaw_from_landmarks (radians), or None
+            now: Current time (time.perf_counter())
+            valid: Boolean, True if raw_twist is valid
+        """
+        if valid and raw_twist is not None and np.isfinite(raw_twist):
+            # Apply neutral offset: twist relative to calibrated neutral
+            relative_twist = raw_twist - self.neutral_offset
+            relative_twist = normalize_angle(relative_twist)
+
+            # Apply deadband
+            if abs(relative_twist) < self.deadband:
+                relative_twist = 0.0
+
+            # Rate limiting (max angular speed)
+            if self.tracking_active and self.prev_time > 0:
+                dt = now - self.prev_time
+                if dt > 0:
+                    max_delta = self.max_speed * dt
+                    delta = normalize_angle(relative_twist - self.prev_twist)
+                    if abs(delta) > max_delta:
+                        relative_twist = normalize_angle(self.prev_twist + np.sign(delta) * max_delta)
+
+            # EMA smoothing
+            if self.was_tracking_lost:
+                # First valid frame after loss - initialize without smoothing
+                self.smoothed_target = relative_twist
+                self.was_tracking_lost = False
+                print(f"\n[WAIST] Tracking resumed.")
+            else:
+                self.smoothed_target = (
+                    self.ema_alpha * relative_twist
+                    + (1.0 - self.ema_alpha) * self.smoothed_target
+                )
+
+            # Clamp to limits
+            self.smoothed_target = float(np.clip(self.smoothed_target, -self.limit, self.limit))
+
+            self.last_valid_time = now
+            self.prev_twist = relative_twist
+            self.prev_time = now
+            self.tracking_active = True
+
+        else:
+            self.check_timeout(now, timeout_sec=0.5)
+
+    def check_timeout(self, now, timeout_sec=0.5):
+        """Transition to tracking-lost state and hold last target if valid samples timed out."""
+        if self.tracking_active and (now - self.last_valid_time > timeout_sec):
+            self.tracking_active = False
+            self.was_tracking_lost = True
+            print(f"\n[WAIST] TRACKING LOST - holding last target ({np.degrees(self.smoothed_target):+.1f} deg).")
+            return True
+        return False
+
+    def get_target(self):
+        """Get current calibrated waist target (radians relative to calibrated neutral, clamped to ±limit)."""
+        return float(np.clip(self.smoothed_target, -self.limit, self.limit))
+
+    def get_relative_target(self):
+        """Get current waist target relative to neutral (for HUD display)."""
+        return self.get_target()
+
+    def reset(self):
+        self.smoothed_target = 0.0
+        self.prev_twist = 0.0
+        self.prev_time = 0.0
+        self.last_valid_time = 0.0
+        self.tracking_active = False
+        self.was_tracking_lost = True
+
+
 # ===================== MUJOCO ROBOT CONTROLLER =====================
 class G1RobotController:
     """Loads the fixed-base G1 MJCF model and provides PD control + standing stabilization."""
@@ -576,16 +807,28 @@ class G1RobotController:
         torque = kp * (clamped_target - current_pos) - kd * current_vel
         self.data.ctrl[aid] = self.clamp_torque(torque, name)
 
-    def apply_controls(self, right_arm_targets, left_arm_targets=None):
-        """Apply independent PD control to both arms + grippers and standing-hold PD control to all other joints."""
+    def apply_controls(self, right_arm_targets, left_arm_targets=None, waist_target=None):
+        """Apply independent PD control to arms, grippers, optional waist yaw, and standing stabilization."""
         if left_arm_targets is None:
             left_arm_targets = DEFAULT_LEFT_ARM_STANDING
 
+        active_waist = waist_target is not None and np.isfinite(waist_target)
+
         for name, target in self.standing_targets.items():
-            # Skip gripper joints - they are controlled via arm targets
+            # Skip gripper joints (controlled via arm targets) and actively tracked waist
             if name in RIGHT_GRIPPER_JOINTS or name in LEFT_GRIPPER_JOINTS:
                 continue
+            if active_waist and name == WAIST_YAW_JOINT:
+                continue
             self._apply_pd(name, target, STABILIZED_KP[name], STABILIZED_KD[name])
+
+        if active_waist:
+            self._apply_pd(
+                WAIST_YAW_JOINT,
+                float(waist_target),
+                STABILIZED_KP[WAIST_YAW_JOINT],
+                STABILIZED_KD[WAIST_YAW_JOINT],
+            )
 
         for name in RIGHT_ARM_JOINTS:
             target = right_arm_targets.get(name, 0.0)
@@ -603,9 +846,9 @@ class G1RobotController:
             target = left_arm_targets.get(name, GRIPPER_OPEN_POS)
             self._apply_pd(name, target, LEFT_GRIPPER_KP[name], LEFT_GRIPPER_KD[name])
 
-    def step(self, right_arm_targets, left_arm_targets=None):
+    def step(self, right_arm_targets, left_arm_targets=None, waist_target=None):
         """Apply controls and advance MuJoCo physics by one step."""
-        self.apply_controls(right_arm_targets, left_arm_targets)
+        self.apply_controls(right_arm_targets, left_arm_targets, waist_target=waist_target)
         mujoco.mj_step(self.model, self.data)
 
 
@@ -744,7 +987,20 @@ def calculate_angle(a, b, c):
     return float(np.arccos(np.clip(cosine_angle, -1.0, 1.0)))
 
 
-def compute_raw_arm_angles(landmarks, prev_pitch=None):
+def compensate_torso_yaw(pt, waist_yaw):
+    """Rotate a mirrored MediaPipe 3D point into the torso-relative frame by undoing waist_yaw.
+
+    In mirrored MediaPipe coords (+x right, +y down, -z forward), waist_yaw > 0 means torso rotated
+    left (+Z_robot), so undoing waist_yaw rotates by -waist_yaw around +Z_robot (+waist_yaw around +Y_mp).
+    """
+    if waist_yaw is None or not np.isfinite(waist_yaw) or abs(waist_yaw) <= 1e-6:
+        return pt
+    cw, sw = float(np.cos(waist_yaw)), float(np.sin(waist_yaw))
+    x, z = float(pt[0]), float(pt[2])
+    return np.array([x * cw - z * sw, float(pt[1]), x * sw + z * cw], dtype=float)
+
+
+def compute_raw_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0):
     """Compute uncalibrated G1 right-arm joint angles from 3D MediaPipe landmarks.
 
     Kinematics match assets/g1_23dof.xml:
@@ -753,13 +1009,19 @@ def compute_raw_arm_angles(landmarks, prev_pitch=None):
       - right_shoulder_yaw_joint   (axis +Z): fixed to 0.0 in Part 1 (unobservable from 3 landmarks).
       - right_elbow_joint          (axis +Y): +1.386 = straight arm, 0.0 = ~100 deg bent, negative = flexed.
       - right_wrist_roll_joint     (axis +X): fixed to 0.0 in Part 1 (unobservable from 3 landmarks).
+
+    Args:
+        landmarks: MediaPipe world landmarks
+        prev_pitch: Previous shoulder pitch for continuity
+        waist_yaw: Torso yaw angle (radians) to compensate for (+left / CCW from above).
+                   Rotates shoulder/elbow/wrist into torso-relative frame before computing arm angles.
     """
     if not are_arm_vectors_valid(landmarks):
         return dict(DEFAULT_RIGHT_ARM_HANGING)
 
-    shoulder = get_landmark_3d(landmarks, RIGHT_SHOULDER)
-    elbow = get_landmark_3d(landmarks, RIGHT_ELBOW)
-    wrist = get_landmark_3d(landmarks, RIGHT_WRIST)
+    shoulder = compensate_torso_yaw(get_landmark_3d(landmarks, RIGHT_SHOULDER), waist_yaw)
+    elbow = compensate_torso_yaw(get_landmark_3d(landmarks, RIGHT_ELBOW), waist_yaw)
+    wrist = compensate_torso_yaw(get_landmark_3d(landmarks, RIGHT_WRIST), waist_yaw)
 
     se_robot = mp_to_robot_vector(elbow - shoulder)
     se_norm_len = float(np.linalg.norm(se_robot))
@@ -814,7 +1076,7 @@ def compute_raw_arm_angles(landmarks, prev_pitch=None):
     }
 
 
-def compute_raw_left_arm_angles(landmarks, prev_pitch=None):
+def compute_raw_left_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0):
     """Compute uncalibrated G1 left-arm joint angles from 3D MediaPipe landmarks.
 
     Uses anatomical-left landmarks (12, 14, 16) which appear on the LEFT side
@@ -826,27 +1088,21 @@ def compute_raw_left_arm_angles(landmarks, prev_pitch=None):
       - left_shoulder_yaw_joint   (axis +Z): fixed to 0.0 (unobservable from 3 landmarks).
       - left_elbow_joint          (axis +Y): +1.386 = straight arm, 0.0 = ~100 deg bent, negative = flexed.
       - left_wrist_roll_joint     (axis +X): fixed to 0.0 (unobservable from 3 landmarks).
+
+    Args:
+        landmarks: MediaPipe world landmarks
+        prev_pitch: Previous shoulder pitch for continuity
+        waist_yaw: Torso yaw angle (radians) to compensate for (+left / CCW from above).
+                   Rotates shoulder/elbow/wrist into torso-relative frame before computing arm angles.
     """
-    if landmarks is None or len(landmarks) <= LEFT_WRIST:
+    if not are_left_arm_vectors_valid(landmarks):
         return dict(DEFAULT_LEFT_ARM_HANGING)
 
-    pts = []
-    for idx in (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST):
-        lm = landmarks[idx]
-        if lm.x is None or lm.y is None or lm.z is None:
-            return dict(DEFAULT_LEFT_ARM_HANGING)
-        pt = np.array([lm.x, lm.y, lm.z], dtype=float)
-        if not np.all(np.isfinite(pt)):
-            return dict(DEFAULT_LEFT_ARM_HANGING)
-        pts.append(pt)
+    shoulder = compensate_torso_yaw(get_landmark_3d(landmarks, LEFT_SHOULDER), waist_yaw)
+    elbow = compensate_torso_yaw(get_landmark_3d(landmarks, LEFT_ELBOW), waist_yaw)
+    wrist = compensate_torso_yaw(get_landmark_3d(landmarks, LEFT_WRIST), waist_yaw)
 
-    shoulder, elbow, wrist = pts
-    se = elbow - shoulder
-    ew = wrist - elbow
-    if float(np.linalg.norm(se)) < MIN_VECTOR_NORM or float(np.linalg.norm(ew)) < MIN_VECTOR_NORM:
-        return dict(DEFAULT_LEFT_ARM_HANGING)
-
-    se_robot = mp_to_robot_vector(se)
+    se_robot = mp_to_robot_vector(elbow - shoulder)
     se_norm_len = float(np.linalg.norm(se_robot))
     if se_norm_len < MIN_VECTOR_NORM:
         return dict(DEFAULT_LEFT_ARM_HANGING)
@@ -938,16 +1194,16 @@ def apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=None)
     return targets
 
 
-def map_pose_to_joints(landmarks, joint_ranges, neutral_offsets=None, prev_pitch=None, prev_left_pitch=None):
+def map_pose_to_joints(landmarks, joint_ranges, neutral_offsets=None, prev_pitch=None, prev_left_pitch=None, waist_yaw=0.0):
     """Map 3D MediaPipe landmarks to calibrated, joint-limit-clamped G1 right-arm + left-arm targets."""
-    raw_right = compute_raw_arm_angles(landmarks, prev_pitch=prev_pitch)
-    raw_left = compute_raw_left_arm_angles(landmarks, prev_pitch=prev_left_pitch)
+    raw_right = compute_raw_arm_angles(landmarks, prev_pitch=prev_pitch, waist_yaw=waist_yaw)
+    raw_left = compute_raw_left_arm_angles(landmarks, prev_pitch=prev_left_pitch, waist_yaw=waist_yaw)
     raw_angles = {**raw_right, **raw_left}
     return apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=neutral_offsets)
 
 
 # ===================== CALIBRATION I/O =====================
-def compute_calibration_offsets(landmarks):
+def compute_calibration_offsets(landmarks, waist_yaw=0.0):
     """Compute neutral pose offsets from a natural hanging-arm pose.
 
     Shoulder pitch/roll map natural hanging -> 0.0 rad.
@@ -956,9 +1212,13 @@ def compute_calibration_offsets(landmarks):
     Yaw and wrist roll remain 0.0 in Part 1.
     Gripper joints have 0.0 offset (open position at neutral).
     Computes offsets for BOTH left and right arms.
+
+    Args:
+        landmarks: MediaPipe world landmarks
+        waist_yaw: Torso yaw angle (radians) to compensate for. Positive = torso rotated right.
     """
-    raw_right = compute_raw_arm_angles(landmarks)
-    raw_left = compute_raw_left_arm_angles(landmarks)
+    raw_right = compute_raw_arm_angles(landmarks, waist_yaw=waist_yaw)
+    raw_left = compute_raw_left_arm_angles(landmarks, waist_yaw=waist_yaw)
     return {
         "right_shoulder_pitch_joint": float(raw_right["right_shoulder_pitch_joint"]),
         "right_shoulder_roll_joint": float(raw_right["right_shoulder_roll_joint"]),

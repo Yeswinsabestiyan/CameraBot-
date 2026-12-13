@@ -26,6 +26,8 @@ from g1_common import (  # noqa: E402
     RIGHT_CONTROL_JOINTS,
     RIGHT_GRIPPER_JOINTS,
     G1RobotController,
+    WAIST_YAW_JOINT,
+    WAIST_YAW_LIMIT,
 )
 
 
@@ -93,11 +95,13 @@ def load_recording(csv_path):
             "target_left_dex1_finger_joint_2_rad",
         }.issubset(set(fieldnames))
 
-        # Track last valid targets per arm/gripper for holding during tracking loss
+        # Track last valid targets per arm/gripper/waist for holding during tracking loss
+        has_waist = "waist_yaw_target_rad" in fieldnames
         last_valid_right = None
         last_valid_left = None
         last_valid_right_gripper = None
         last_valid_left_gripper = None
+        last_valid_waist = 0.0
 
         for row in reader:
             # Parse right arm targets with NaN/Inf safety
@@ -171,16 +175,29 @@ def load_recording(csv_path):
                     last_valid_left_gripper = dict(l_grip)
                 left_targets.update(l_grip)
 
+            # Parse optional waist target (Stage 3 format), holding last valid and clamping safely
+            waist_target = 0.0
+            if has_waist:
+                parsed_waist = _safe_float(row.get("waist_yaw_target_rad"))
+                if parsed_waist is None or not np.isfinite(parsed_waist):
+                    waist_target = last_valid_waist
+                else:
+                    waist_target = float(np.clip(parsed_waist, -WAIST_YAW_LIMIT, WAIST_YAW_LIMIT))
+                    last_valid_waist = waist_target
+
             # Tracking status: bilateral format has separate statuses
             tracking_right = row.get("right_tracking_status", row.get("tracking_status", "unknown"))
             tracking_left = row.get("left_tracking_status", "unknown")
+            tracking_waist = row.get("waist_tracking_status", "unknown") if has_waist else "unknown"
 
             frames.append({
                 "timestamp": float(row["timestamp"]),
                 "right_targets": right_targets,
                 "left_targets": left_targets,
+                "waist_target": waist_target,
                 "tracking_right": tracking_right,
                 "tracking_left": tracking_left,
+                "tracking_waist": tracking_waist,
                 # Hand calibration data (Part 2 enhanced format)
                 "right_hand_open_cal": _safe_float(row.get("right_hand_open_cal")),
                 "right_hand_fist_cal": _safe_float(row.get("right_hand_fist_cal")),
@@ -204,6 +221,13 @@ def _validate_targets(targets, control_joints, label):
         else:
             validated[name] = val
     return validated
+
+
+def _clamp_waist_target(val):
+    """Validate and clamp a waist target to conservative limits."""
+    if val is None or not np.isfinite(val):
+        return 0.0
+    return float(np.clip(val, -WAIST_YAW_LIMIT, WAIST_YAW_LIMIT))
 
 
 def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
@@ -235,7 +259,8 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             # Final defensive validation before sending to controller
             right_tgt = _validate_targets(frames[idx]["right_targets"], RIGHT_CONTROL_JOINTS, "right")
             left_tgt = _validate_targets(frames[idx]["left_targets"], LEFT_CONTROL_JOINTS, "left")
-            controller.step(right_tgt, left_tgt)
+            waist_target = _clamp_waist_target(frames[idx].get("waist_target", 0.0))
+            controller.step(right_tgt, left_tgt, waist_target=waist_target)
         final_right = {
             name: float(controller.data.qpos[controller.qpos_indices[name]])
             for name in RIGHT_ARM_JOINTS
@@ -252,14 +277,19 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             name: float(controller.data.qpos[controller.qpos_indices[name]])
             for name in LEFT_GRIPPER_JOINTS
         }
+        final_waist = {
+            WAIST_YAW_JOINT: float(controller.data.qpos[controller.qpos_indices[WAIST_YAW_JOINT]])
+        }
         print("Headless replay complete.")
         print("Final right arm positions:", final_right)
         print("Final left arm positions:", final_left)
+        print("Final waist position:", final_waist)
         return {
             "right": final_right,
             "left": final_left,
             "right_gripper": final_right_gripper,
             "left_gripper": final_left_gripper,
+            "waist": final_waist,
         }
 
     running = True
@@ -289,15 +319,17 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             # Final defensive validation before sending to controller
             right_tgt = _validate_targets(frames[idx]["right_targets"], RIGHT_CONTROL_JOINTS, "right")
             left_tgt = _validate_targets(frames[idx]["left_targets"], LEFT_CONTROL_JOINTS, "left")
-            controller.step(right_tgt, left_tgt)
+            waist_target = _clamp_waist_target(frames[idx].get("waist_target", 0.0))
+            controller.step(right_tgt, left_tgt, waist_target=waist_target)
             viewer.sync()
 
             if idx >= len(frames) - 1 and elapsed > duration + 1.0:
                 print("\nReplay finished. Press ESC or close the viewer window to exit.")
                 final_right = _validate_targets(frames[-1]["right_targets"], RIGHT_CONTROL_JOINTS, "right")
                 final_left = _validate_targets(frames[-1]["left_targets"], LEFT_CONTROL_JOINTS, "left")
+                final_waist = _clamp_waist_target(frames[-1].get("waist_target", 0.0))
                 while viewer.is_running() and running:
-                    controller.step(final_right, final_left)
+                    controller.step(final_right, final_left, waist_target=final_waist)
                     viewer.sync()
                     time.sleep(0.01)
                 break

@@ -62,23 +62,41 @@ from g1_common import (  # noqa: E402
     get_landmark_3d,
     load_calibration,
     load_hand_calibration,
+    load_waist_calibration,
     map_pose_to_joints,
     save_calibration,
     save_hand_calibration,
+    save_waist_calibration,
     calculate_hand_closedness,
     map_closedness_to_gripper,
     DEFAULT_HAND_CALIBRATION,
+    DEFAULT_WAIST_CALIBRATION,
+    WAIST_CALIBRATION_FILE,
     GRIPPER_OPEN_POS,
     GRIPPER_CLOSED_POS,
+    WaistTracker,
+    compute_waist_yaw_from_landmarks,
+    WAIST_YAW_JOINT,
+    LEFT_HIP,
+    RIGHT_HIP,
 )
 
 CALIBRATION_TIMEOUT_SEC = 5.0
 BASE_SMOOTHING_ALPHA = 0.30
 RESUME_RAMP_FRAMES = 25
 GRIPPER_SMOOTHING_ALPHA = 0.40  # Faster response for grippers (~0.2s)
+HAND_CAL_DURATION_SEC = 1.0
+HAND_CAL_MIN_SAMPLES = 3
+MAX_HAND_WRIST_DIST_PX = 150.0
+LABEL_HAND_WRIST_DIST_PX = 200.0
+HAND_AMBIGUITY_MARGIN_PX = 25.0
+HAND_LABEL_MATCH_BONUS_PX = 15.0
+HAND_FPS_LOW_THRESHOLD = 25.0
+HAND_FPS_HIGH_THRESHOLD = 28.0
+MAX_HAND_CACHE_AGE_SEC = 0.25
 
 # CSV_HEADER includes arm landmarks, raw angles, targets, tracking status,
-# plus hand closedness, gripper targets, AND hand calibration values
+# plus hand closedness, gripper targets, hand calibration values, AND waist tracking
 CSV_HEADER = [
     "timestamp",
     # Right arm landmarks
@@ -112,6 +130,9 @@ CSV_HEADER = [
     "right_hand_detected", "left_hand_detected",
     # Tracking status per arm
     "right_tracking_status", "left_tracking_status",
+    # Waist tracking
+    "waist_yaw_rad", "waist_yaw_target_rad", "waist_tracking_status",
+    "waist_neutral_offset_rad",
 ]
 
 
@@ -137,6 +158,8 @@ class SessionRecorder:
         self._last_valid_right_fist_cal = None
         self._last_valid_left_open_cal = None
         self._last_valid_left_fist_cal = None
+        self._last_valid_waist_target = None
+        self._last_valid_waist_neutral = None
 
     @property
     def is_recording(self):
@@ -175,7 +198,9 @@ class SessionRecorder:
                   right_closedness=None, left_closedness=None,
                   right_hand_detected=False, left_hand_detected=False,
                   right_open_cal=None, right_fist_cal=None,
-                  left_open_cal=None, left_fist_cal=None):
+                  left_open_cal=None, left_fist_cal=None,
+                  waist_yaw_raw=None, waist_yaw_target=None, waist_tracking_active=False,
+                  waist_neutral_offset=None):
         with self._lock:
             if self.writer is None:
                 return
@@ -349,6 +374,30 @@ class SessionRecorder:
             else:
                 l_fist_cal_val = "nan"
 
+            # Waist data
+            if waist_yaw_raw is not None:
+                waist_raw_val = f"{waist_yaw_raw:.6f}"
+            else:
+                waist_raw_val = "nan"
+
+            if waist_yaw_target is not None:
+                waist_tgt_val = f"{waist_yaw_target:.6f}"
+                self._last_valid_waist_target = waist_yaw_target
+            elif self._last_valid_waist_target is not None:
+                waist_tgt_val = f"{self._last_valid_waist_target:.6f}"
+            else:
+                waist_tgt_val = "nan"
+
+            waist_status = "TRACKING" if waist_tracking_active else "LOST"
+
+            if waist_neutral_offset is not None:
+                waist_neutral_val = f"{waist_neutral_offset:.6f}"
+                self._last_valid_waist_neutral = waist_neutral_offset
+            elif self._last_valid_waist_neutral is not None:
+                waist_neutral_val = f"{self._last_valid_waist_neutral:.6f}"
+            else:
+                waist_neutral_val = "nan"
+
             row = [
                 f"{ts:.6f}",
                 *r_lm_vals,
@@ -361,6 +410,7 @@ class SessionRecorder:
                 r_open_cal_val, r_fist_cal_val, l_open_cal_val, l_fist_cal_val,
                 r_hand_det, l_hand_det,
                 r_status, l_status,
+                waist_raw_val, waist_tgt_val, waist_status, waist_neutral_val,
             ]
             self.writer.writerow(row)
             self.row_count += 1
@@ -452,6 +502,328 @@ class HandTracker:
         self.smoothed_gripper_pos = GRIPPER_OPEN_POS
 
 
+def robust_closedness_average(samples, min_samples=HAND_CAL_MIN_SAMPLES):
+    """Compute outlier-resistant closedness average (20% trimmed mean for >=5, median for 3-4)."""
+    valid = sorted(
+        float(s)
+        for s in samples
+        if s is not None and np.isfinite(s) and 0.0 <= float(s) <= 1.0
+    )
+    if len(valid) < min_samples:
+        return None
+    if len(valid) >= 5:
+        trim = max(1, len(valid) // 5)
+        trimmed = valid[trim:-trim]
+        if trimmed:
+            return float(np.mean(trimmed))
+    return float(np.median(valid))
+
+
+class HandCalibrationSession:
+    """Multi-frame (~1.0s) O/F hand calibration collector with per-hand robust averaging."""
+
+    def __init__(self, duration_sec=HAND_CAL_DURATION_SEC, min_samples=HAND_CAL_MIN_SAMPLES):
+        self.duration_sec = duration_sec
+        self.min_samples = min_samples
+        self.active = False
+        self.mode = None  # "open" or "fist"
+        self.start_time = 0.0
+        self.right_samples = []
+        self.left_samples = []
+        self.status_message = ""
+        self.status_until = 0.0
+
+    def start(self, mode, now):
+        if mode not in ("open", "fist"):
+            raise ValueError(f"Unsupported hand calibration mode: {mode}")
+        self.active = True
+        self.mode = mode
+        self.start_time = now
+        self.right_samples = []
+        self.left_samples = []
+        self.status_message = ""
+        print(f"\n[HAND CAL] Hold detected hand(s) {mode.upper()} for {self.duration_sec:.1f}s...")
+
+    def add_samples(self, right_closedness, left_closedness, right_detected, left_detected):
+        if not self.active:
+            return
+        if right_detected and right_closedness is not None and np.isfinite(right_closedness):
+            self.right_samples.append(float(right_closedness))
+        if left_detected and left_closedness is not None and np.isfinite(left_closedness):
+            self.left_samples.append(float(left_closedness))
+
+    def step(self, now, right_tracker, left_tracker, save_fn=save_hand_calibration):
+        if not self.active:
+            return None
+        if (now - self.start_time) < self.duration_sec:
+            return None
+
+        r_val = robust_closedness_average(self.right_samples, self.min_samples)
+        l_val = robust_closedness_average(self.left_samples, self.min_samples)
+
+        updated_right = False
+        updated_left = False
+        if r_val is not None:
+            if self.mode == "open":
+                right_tracker.open_cal = r_val
+            else:
+                right_tracker.fist_cal = r_val
+            updated_right = True
+        if l_val is not None:
+            if self.mode == "open":
+                left_tracker.open_cal = l_val
+            else:
+                left_tracker.fist_cal = l_val
+            updated_left = True
+
+        saved = False
+        parts = []
+        if updated_right:
+            parts.append(f"R={r_val:.2f}({len(self.right_samples)})")
+        if updated_left:
+            parts.append(f"L={l_val:.2f}({len(self.left_samples)})")
+
+        if updated_right or updated_left:
+            saved = bool(save_fn({
+                "right_open": right_tracker.open_cal,
+                "right_fist": right_tracker.fist_cal,
+                "left_open": left_tracker.open_cal,
+                "left_fist": left_tracker.fist_cal,
+            }))
+            self.status_message = f"CAL {self.mode.upper()} SAVED: {' '.join(parts)}"
+            print(f"\n[HAND CAL] {self.status_message}")
+        else:
+            self.status_message = (
+                f"CAL {self.mode.upper()} SKIPPED: insufficient samples "
+                f"(R:{len(self.right_samples)} L:{len(self.left_samples)} < {self.min_samples})"
+            )
+            print(f"\n[HAND CAL] {self.status_message}; keeping previous calibration.")
+
+        self.active = False
+        self.status_until = now + 2.5
+        return {
+            "mode": self.mode,
+            "updated_right": updated_right,
+            "updated_left": updated_left,
+            "r_val": r_val,
+            "l_val": l_val,
+            "saved": saved,
+        }
+
+    def get_hud_text(self, now):
+        if self.active:
+            elapsed = max(0.0, min(self.duration_sec, now - self.start_time))
+            return (
+                f"HAND CAL {self.mode.upper()}: {elapsed:.1f}/{self.duration_sec:.1f}s "
+                f"(R:{len(self.right_samples)} L:{len(self.left_samples)})"
+            )
+        if self.status_message and now < self.status_until:
+            return self.status_message
+        return ""
+
+
+def _hand_wrist_cost(
+    hand_wrist_2d,
+    hand_label,
+    side,
+    wrist_2d,
+    prev_pos=None,
+    max_dist=MAX_HAND_WRIST_DIST_PX,
+    label_max_dist=LABEL_HAND_WRIST_DIST_PX,
+    label_bonus_px=HAND_LABEL_MATCH_BONUS_PX,
+):
+    """Return (raw_dist, cost, label_matches) for assigning a hand to one wrist, or None if invalid."""
+    if wrist_2d is None or hand_wrist_2d is None:
+        return None
+    raw_d = float(np.hypot(hand_wrist_2d[0] - wrist_2d[0], hand_wrist_2d[1] - wrist_2d[1]))
+    # Frame is horizontally mirrored (cv2.flip(frame, 1)): MediaPipe "Left" = user's right hand.
+    expected_label = "Left" if side == "right" else "Right"
+    label_matches = (hand_label == expected_label)
+    limit = label_max_dist if label_matches else max_dist
+    if raw_d >= limit:
+        return None
+
+    cost = raw_d
+    if label_matches:
+        cost = max(0.0, cost - label_bonus_px)
+    if prev_pos is not None:
+        prev_d = float(np.hypot(hand_wrist_2d[0] - prev_pos[0], hand_wrist_2d[1] - prev_pos[1]))
+        cost += min(prev_d, 100.0)
+    return (raw_d, cost, label_matches)
+
+
+def assign_hands_to_wrists(
+    detected_hands,
+    right_wrist_2d,
+    left_wrist_2d,
+    prev_assignments=None,
+    max_dist=MAX_HAND_WRIST_DIST_PX,
+    label_max_dist=LABEL_HAND_WRIST_DIST_PX,
+    ambiguity_margin=HAND_AMBIGUITY_MARGIN_PX,
+):
+    """Assign detected hands to right/left pose wrists strictly one-to-one.
+
+    detected_hands: sequence of (hand_landmarks, hand_label, hand_wrist_2d).
+    Returns (right_hand_landmarks, left_hand_landmarks).
+    """
+    if not detected_hands or (right_wrist_2d is None and left_wrist_2d is None):
+        return None, None
+
+    prev_r = prev_assignments.get("right") if prev_assignments else None
+    prev_l = prev_assignments.get("left") if prev_assignments else None
+
+    # Compute valid costs for each detected hand to right/left pose wrists
+    r_costs = []
+    l_costs = []
+    for lm, label, hw in detected_hands:
+        r_costs.append(_hand_wrist_cost(
+            hw, label, "right", right_wrist_2d, prev_r,
+            max_dist=max_dist, label_max_dist=label_max_dist,
+        ))
+        l_costs.append(_hand_wrist_cost(
+            hw, label, "left", left_wrist_2d, prev_l,
+            max_dist=max_dist, label_max_dist=label_max_dist,
+        ))
+
+    n = len(detected_hands)
+
+    # Search best one-to-one two-hand pairing (i -> right, j -> left, i != j)
+    two_hand_pairs = []
+    for i in range(n):
+        if r_costs[i] is None:
+            continue
+        for j in range(n):
+            if i == j or l_costs[j] is None:
+                continue
+            total_cost = r_costs[i][1] + l_costs[j][1]
+            two_hand_pairs.append((total_cost, i, j))
+
+    if two_hand_pairs:
+        two_hand_pairs.sort(key=lambda x: x[0])
+        best_cost, best_i, best_j = two_hand_pairs[0]
+        # When no prior assignment exists, reject symmetric/ambiguous two-hand swaps
+        if prev_r is None and prev_l is None:
+            for alt_cost, alt_i, alt_j in two_hand_pairs[1:]:
+                if alt_i == best_j and alt_j == best_i:
+                    if abs(alt_cost - best_cost) < ambiguity_margin:
+                        return None, None
+                    break
+        return detected_hands[best_i][0], detected_hands[best_j][0]
+
+    # Single-hand fallback: pick best single assignment while rejecting ambiguous wrist ties
+    single_candidates = []
+    for i in range(n):
+        cr = r_costs[i]
+        cl = l_costs[i]
+        if cr is not None and cl is not None:
+            if abs(cr[1] - cl[1]) < ambiguity_margin:
+                continue  # Hand is ambiguous between right and left wrists
+            if cr[1] < cl[1]:
+                single_candidates.append((cr[1], "right", i))
+            else:
+                single_candidates.append((cl[1], "left", i))
+        elif cr is not None:
+            single_candidates.append((cr[1], "right", i))
+        elif cl is not None:
+            single_candidates.append((cl[1], "left", i))
+
+    if not single_candidates:
+        return None, None
+
+    single_candidates.sort(key=lambda x: x[0])
+    _, side, idx = single_candidates[0]
+    if side == "right":
+        return detected_hands[idx][0], None
+    return None, detected_hands[idx][0]
+
+
+class AdaptiveHandDetector:
+    """Adaptive hand-detection scheduler: runs every 2nd frame below ~25 FPS with stale-cache expiry."""
+
+    def __init__(
+        self,
+        fps_low_threshold=HAND_FPS_LOW_THRESHOLD,
+        fps_high_threshold=HAND_FPS_HIGH_THRESHOLD,
+        low_fps_frames=10,
+        high_fps_frames=30,
+        max_cache_age_sec=MAX_HAND_CACHE_AGE_SEC,
+    ):
+        self.fps_low_threshold = fps_low_threshold
+        self.fps_high_threshold = fps_high_threshold
+        self.low_fps_frames = low_fps_frames
+        self.high_fps_frames = high_fps_frames
+        self.max_cache_age_sec = max_cache_age_sec
+
+        self.every_second_frame = False
+        self._low_count = 0
+        self._high_count = 0
+
+        self.cached_right_hand = None
+        self.cached_left_hand = None
+        self.cached_right_time = None
+        self.cached_left_time = None
+
+    def observe_fps(self, fps):
+        if fps <= 0.0 or not np.isfinite(fps):
+            return self.every_second_frame
+        if not self.every_second_frame:
+            if fps < self.fps_low_threshold:
+                self._low_count += 1
+                if self._low_count >= self.low_fps_frames:
+                    self.every_second_frame = True
+                    self._low_count = 0
+                    self._high_count = 0
+            else:
+                self._low_count = 0
+        else:
+            if fps >= self.fps_high_threshold:
+                self._high_count += 1
+                if self._high_count >= self.high_fps_frames:
+                    self.every_second_frame = False
+                    self._high_count = 0
+                    self._low_count = 0
+            else:
+                self._high_count = 0
+        return self.every_second_frame
+
+    def should_run_detection(self, frame_idx):
+        return (not self.every_second_frame) or (frame_idx % 2 == 0)
+
+    def update_cache(self, now, right_hand, left_hand):
+        if right_hand is not None:
+            self.cached_right_hand = right_hand
+            self.cached_right_time = now
+        else:
+            self.cached_right_hand = None
+            self.cached_right_time = None
+
+        if left_hand is not None:
+            self.cached_left_hand = left_hand
+            self.cached_left_time = now
+        else:
+            self.cached_left_hand = None
+            self.cached_left_time = None
+
+    def get_cached(self, now):
+        r_hand = None
+        l_hand = None
+        if self.cached_right_hand is not None and self.cached_right_time is not None:
+            if (now - self.cached_right_time) <= self.max_cache_age_sec:
+                r_hand = self.cached_right_hand
+            else:
+                self.cached_right_hand = None
+                self.cached_right_time = None
+
+        if self.cached_left_hand is not None and self.cached_left_time is not None:
+            if (now - self.cached_left_time) <= self.max_cache_age_sec:
+                l_hand = self.cached_left_hand
+            else:
+                self.cached_left_hand = None
+                self.cached_left_time = None
+
+        return r_hand, l_hand, (r_hand is not None), (l_hand is not None)
+
+
 class ArmTracker:
     """Independent per-arm tracking state, freeze-on-loss, smooth resume ramp, and EMA smoothing."""
 
@@ -525,7 +897,7 @@ class BilateralPoseTracker:
         self.right = ArmTracker("Right", RIGHT_ARM_JOINTS, DEFAULT_RIGHT_ARM_HANGING)
         self.left = ArmTracker("Left", LEFT_ARM_JOINTS, DEFAULT_LEFT_ARM_HANGING)
 
-    def process_frame(self, world_landmarks, valid_right, valid_left, now, neutral_offsets=None):
+    def process_frame(self, world_landmarks, valid_right, valid_left, now, neutral_offsets=None, waist_yaw=0.0):
         has_right = bool(valid_right and world_landmarks is not None)
         has_left = bool(valid_left and world_landmarks is not None)
 
@@ -539,11 +911,12 @@ class BilateralPoseTracker:
                 neutral_offsets=neutral_offsets,
                 prev_pitch=self.right.prev_pitch,
                 prev_left_pitch=self.left.prev_pitch,
+                waist_yaw=waist_yaw,
             )
             if has_right:
-                raw_right = compute_raw_arm_angles(world_landmarks, prev_pitch=self.right.prev_pitch)
+                raw_right = compute_raw_arm_angles(world_landmarks, prev_pitch=self.right.prev_pitch, waist_yaw=waist_yaw)
             if has_left:
-                raw_left = compute_raw_left_arm_angles(world_landmarks, prev_pitch=self.left.prev_pitch)
+                raw_left = compute_raw_left_arm_angles(world_landmarks, prev_pitch=self.left.prev_pitch, waist_yaw=waist_yaw)
 
         self.right.update(has_right, mapped, raw_right, now)
         self.left.update(has_left, mapped, raw_left, now)
@@ -587,6 +960,8 @@ def main(record_on_start=False):
     )
 
     neutral_offsets = load_calibration()
+    waist_calibration = load_waist_calibration()
+    waist_tracker = WaistTracker(neutral_offset=waist_calibration["neutral_waist_yaw"])
     recorder = SessionRecorder()
     if record_on_start:
         recorder.start()
@@ -595,6 +970,8 @@ def main(record_on_start=False):
     running = True
     calibration_requested = False
     calibration_deadline = 0.0
+    waist_calibration_requested = False
+    waist_calibration_deadline = 0.0
 
     # Shared status for webcam HUD overlay (bilateral keys)
     hud_state = {
@@ -612,6 +989,10 @@ def main(record_on_start=False):
         "l_hand_detected": False,
         "r_closedness": 0.0,
         "l_closedness": 0.0,
+        "waist_yaw_deg": 0.0,
+        "waist_target_deg": 0.0,
+        "waist_tracking_valid": False,
+        "waist_calibrating": False,
     }
     hud_lock = threading.Lock()
 
@@ -632,12 +1013,16 @@ def main(record_on_start=False):
             hud_state["recording"] = recorder.is_recording
 
     def request_hand_calibration(mode):
-        flag_suffix = "capture_open" if mode == "open" else "capture_fist"
         with hud_lock:
-            if hud_state.get("r_hand_detected", False):
-                hud_state[f"r_{flag_suffix}"] = True
-            if hud_state.get("l_hand_detected", False):
-                hud_state[f"l_{flag_suffix}"] = True
+            hud_state["pending_hand_cal_mode"] = mode
+
+    def start_waist_calibration():
+        nonlocal waist_calibration_requested, waist_calibration_deadline
+        waist_calibration_requested = True
+        waist_calibration_deadline = time.perf_counter() + CALIBRATION_TIMEOUT_SEC
+        with hud_lock:
+            hud_state["waist_calibrating"] = True
+        print("\n[WAIST CALIBRATION] Stand naturally facing camera. Waiting for a valid visible pose...")
 
     def vision_thread():
         nonlocal running
@@ -686,6 +1071,9 @@ def main(record_on_start=False):
             prev_t = start_t
             last_ts_ms = -1
             fps = 0.0
+            frame_idx = 0
+            hand_scheduler = AdaptiveHandDetector()
+            prev_hand_assignments = {"right": None, "left": None}
 
             while running:
                 ret, frame = cap.read()
@@ -702,7 +1090,7 @@ def main(record_on_start=False):
                     ts_ms = last_ts_ms + 1
                 last_ts_ms = ts_ms
 
-                # Detect pose
+                # Detect pose (every frame, unchanged)
                 pose_result = pose_detector.detect_for_video(mp_image, ts_ms)
                 display_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
 
@@ -721,67 +1109,84 @@ def main(record_on_start=False):
                 else:
                     valid_right, valid_left = False, False
 
-                # Detect hands (every frame, but could be every 2nd frame for performance)
+                # Adaptive hand detection (every frame >=25 FPS, every 2nd frame <25 FPS)
+                now_hand = time.perf_counter()
+                run_hand_det = hand_scheduler.should_run_detection(frame_idx)
+                frame_idx += 1
+
                 right_hand_landmarks = None
                 left_hand_landmarks = None
                 right_hand_detected = False
                 left_hand_detected = False
 
-                # Process hand detection every frame for now (can optimize to every 2nd frame later)
-                hand_result = hand_detector.detect_for_video(mp_image, ts_ms)
+                if run_hand_det:
+                    hand_result = hand_detector.detect_for_video(mp_image, ts_ms)
 
-                if hand_result.hand_landmarks and image_landmarks is not None:
-                    # Match detected hands to arms using 2D wrist proximity
-                    # Get pose wrist positions in image coordinates (2D)
-                    h, w = display_frame.shape[:2]
-                    right_wrist_2d = None
-                    left_wrist_2d = None
+                    if hand_result.hand_landmarks and image_landmarks is not None:
+                        h, w = display_frame.shape[:2]
+                        right_wrist_2d = None
+                        left_wrist_2d = None
 
-                    if valid_right:
-                        rw = image_landmarks[RIGHT_WRIST]
-                        if rw.x is not None and rw.y is not None and np.isfinite(rw.x) and np.isfinite(rw.y):
-                            right_wrist_2d = (int(rw.x * w), int(rw.y * h))
+                        if valid_right:
+                            rw = image_landmarks[RIGHT_WRIST]
+                            if rw.x is not None and rw.y is not None and np.isfinite(rw.x) and np.isfinite(rw.y):
+                                right_wrist_2d = (int(rw.x * w), int(rw.y * h))
 
-                    if valid_left:
-                        lw = image_landmarks[LEFT_WRIST]
-                        if lw.x is not None and lw.y is not None and np.isfinite(lw.x) and np.isfinite(lw.y):
-                            left_wrist_2d = (int(lw.x * w), int(lw.y * h))
+                        if valid_left:
+                            lw = image_landmarks[LEFT_WRIST]
+                            if lw.x is not None and lw.y is not None and np.isfinite(lw.x) and np.isfinite(lw.y):
+                                left_wrist_2d = (int(lw.x * w), int(lw.y * h))
 
-                    # For each detected hand, find closest pose wrist
-                    for hand_landmarks, handedness in zip(hand_result.hand_landmarks, hand_result.handedness):
-                        hand_wrist = hand_landmarks[HAND_WRIST]
-                        if hand_wrist.x is None or hand_wrist.y is None or not (np.isfinite(hand_wrist.x) and np.isfinite(hand_wrist.y)):
-                            continue
-                        hand_wrist_2d = (int(hand_wrist.x * w), int(hand_wrist.y * h))
+                        detected_hands = []
+                        handedness_list = hand_result.handedness or [[]] * len(hand_result.hand_landmarks)
+                        for hand_landmarks, handedness in zip(hand_result.hand_landmarks, handedness_list):
+                            hand_wrist = hand_landmarks[HAND_WRIST]
+                            if (
+                                hand_wrist.x is None
+                                or hand_wrist.y is None
+                                or not (np.isfinite(hand_wrist.x) and np.isfinite(hand_wrist.y))
+                            ):
+                                continue
+                            hand_wrist_2d = (int(hand_wrist.x * w), int(hand_wrist.y * h))
+                            hand_label = handedness[0].category_name if handedness else "Unknown"
+                            detected_hands.append((hand_landmarks, hand_label, hand_wrist_2d))
 
-                        # Calculate distances to both pose wrists
-                        right_dist = float('inf')
-                        left_dist = float('inf')
+                        right_hand_landmarks, left_hand_landmarks = assign_hands_to_wrists(
+                            detected_hands,
+                            right_wrist_2d,
+                            left_wrist_2d,
+                            prev_assignments=prev_hand_assignments,
+                        )
 
-                        if right_wrist_2d is not None:
-                            right_dist = np.hypot(hand_wrist_2d[0] - right_wrist_2d[0], hand_wrist_2d[1] - right_wrist_2d[1])
-                        if left_wrist_2d is not None:
-                            left_dist = np.hypot(hand_wrist_2d[0] - left_wrist_2d[0], hand_wrist_2d[1] - left_wrist_2d[1])
+                        def _hand_px(hand_lms):
+                            if hand_lms is None:
+                                return None
+                            hw = hand_lms[HAND_WRIST]
+                            return (int(hw.x * w), int(hw.y * h))
 
-                        # Assign to closest wrist (with a reasonable threshold)
-                        # The hand's own handedness classification can also help
-                        hand_label = handedness[0].category_name if handedness else "Unknown"
+                        prev_hand_assignments = {
+                            "right": _hand_px(right_hand_landmarks),
+                            "left": _hand_px(left_hand_landmarks),
+                        }
+                    else:
+                        prev_hand_assignments = {"right": None, "left": None}
 
-                        # Use proximity as primary, handedness as tiebreaker
-                        if right_dist < left_dist and right_dist < 150:  # 150px threshold
-                            right_hand_landmarks = hand_landmarks
-                            right_hand_detected = True
-                        elif left_dist < right_dist and left_dist < 150:
-                            left_hand_landmarks = hand_landmarks
-                            left_hand_detected = True
-                        # Fallback: frame is horizontally mirrored (cv2.flip(frame, 1)),
-                        # so MediaPipe "Left" corresponds to user's right hand and vice versa.
-                        elif hand_label == "Left" and right_dist < 200:
-                            right_hand_landmarks = hand_landmarks
-                            right_hand_detected = True
-                        elif hand_label == "Right" and left_dist < 200:
-                            left_hand_landmarks = hand_landmarks
-                            left_hand_detected = True
+                    hand_scheduler.update_cache(now_hand, right_hand_landmarks, left_hand_landmarks)
+                    right_hand_detected = right_hand_landmarks is not None
+                    left_hand_detected = left_hand_landmarks is not None
+                else:
+                    (
+                        right_hand_landmarks,
+                        left_hand_landmarks,
+                        right_hand_detected,
+                        left_hand_detected,
+                    ) = hand_scheduler.get_cached(now_hand)
+                    if not valid_right:
+                        right_hand_landmarks = None
+                        right_hand_detected = False
+                    if not valid_left:
+                        left_hand_landmarks = None
+                        left_hand_detected = False
 
                 # Draw pose landmarks
                 if image_landmarks is not None:
@@ -830,8 +1235,15 @@ def main(record_on_start=False):
                     if lw.x is not None and lw.y is not None and np.isfinite(lw.x) and np.isfinite(lw.y):
                         cv2.circle(display_frame, (int(lw.x * w), int(lw.y * h)), 12, (255, 0, 255), 3)
 
+                # Compute waist yaw from landmarks
+                waist_yaw_raw = None
+                waist_valid = False
+                if world_landmarks is not None:
+                    waist_yaw_raw = compute_waist_yaw_from_landmarks(world_landmarks)
+                    waist_valid = waist_yaw_raw is not None
+
                 # Deliver latest frame status to control loop (drop stale item if full)
-                # Payload now includes hand landmarks and detection status
+                # Payload now includes hand landmarks, detection status, hand cadence flag, and waist yaw
                 payload = (
                     world_landmarks if (valid_right or valid_left) else None,
                     valid_right,
@@ -840,6 +1252,9 @@ def main(record_on_start=False):
                     left_hand_landmarks,
                     right_hand_detected,
                     left_hand_detected,
+                    run_hand_det,
+                    waist_yaw_raw,
+                    waist_valid,
                 )
                 if pose_queue.full():
                     try:
@@ -851,13 +1266,14 @@ def main(record_on_start=False):
                 except queue.Full:
                     pass
 
-                # Lightweight FPS computation
+                # Lightweight FPS computation + adaptive hand cadence
                 now_t = time.perf_counter()
                 dt = now_t - prev_t
                 prev_t = now_t
                 if dt > 0:
                     inst_fps = 1.0 / dt
                     fps = inst_fps if fps == 0.0 else (0.9 * fps + 0.1 * inst_fps)
+                hand_every_2nd = hand_scheduler.observe_fps(fps)
 
                 with hud_lock:
                     is_cal = hud_state["calibrating"]
@@ -882,6 +1298,18 @@ def main(record_on_start=False):
                     l_fist_cal = hud_state.get("l_fist_cal", 0.85)
                     r_grip_pct = hud_state.get("r_grip_pct", 0.0)
                     l_grip_pct = hud_state.get("l_grip_pct", 0.0)
+                    hand_cal_hud = hud_state.get("hand_cal_hud", "")
+                    waist_yaw_deg = hud_state.get("waist_yaw_deg", 0.0)
+                    waist_target_deg = hud_state.get("waist_target_deg", 0.0)
+                    waist_tracking_valid = hud_state.get("waist_tracking_valid", False)
+                    is_waist_cal = hud_state.get("waist_calibrating", False)
+                    # Waist calibration HUD with timeout (already holding hud_lock)
+                    now_viz = time.perf_counter()
+                    waist_cal_hud = hud_state.get("waist_cal_hud", "")
+                    waist_cal_until = hud_state.get("waist_cal_until", 0.0)
+                    if waist_cal_hud and now_viz > waist_cal_until:
+                        waist_cal_hud = ""
+                        hud_state["waist_cal_hud"] = ""
 
                 # Right arm HUD
                 if r_tracking:
@@ -973,13 +1401,53 @@ def main(record_on_start=False):
                         1,
                     )
 
+                # Waist tracking HUD
+                waist_hud_y = hand_hud_y + 25
+                waist_color = (255, 165, 0) if waist_tracking_valid else (0, 0, 255)  # Orange for waist
+                cv2.putText(
+                    display_frame,
+                    f"WAIST: raw={waist_yaw_deg:+.1f} deg target={waist_target_deg:+.1f} deg ({'TRACKING' if waist_tracking_valid else 'LOST'})",
+                    (10, waist_hud_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    waist_color,
+                    1,
+                )
+
                 if is_cal:
                     cv2.putText(
                         display_frame,
                         "CALIBRATING: Hold BOTH arms naturally at sides...",
-                        (10, hand_hud_y + 25),
+                        (10, waist_hud_y + 25),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.6,
+                        (0, 255, 255),
+                        2,
+                    )
+
+                if hand_cal_hud:
+                    hud_color = (0, 255, 255) if "HAND CAL" in hand_cal_hud else (0, 255, 0)
+                    cv2.putText(
+                        display_frame,
+                        hand_cal_hud,
+                        (10, waist_hud_y + 50),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        hud_color,
+                        2,
+                    )
+
+                # Waist calibration HUD (status prompt while calibrating, or completion message)
+                waist_cal_display = waist_cal_hud
+                if is_waist_cal and not waist_cal_display:
+                    waist_cal_display = "WAIST CALIBRATING: Stand naturally facing camera..."
+                if waist_cal_display:
+                    cv2.putText(
+                        display_frame,
+                        waist_cal_display,
+                        (10, waist_hud_y + 75),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
                         (0, 255, 255),
                         2,
                     )
@@ -995,9 +1463,10 @@ def main(record_on_start=False):
                         2,
                     )
 
+                hand_mode_tag = "1/2 frames" if hand_every_2nd else "1/1 frames"
                 cv2.putText(
                     display_frame,
-                    f"FPS: {fps:.1f}",
+                    f"FPS: {fps:.1f} | Hand: {hand_mode_tag}",
                     (10, display_frame.shape[0] - 20),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
@@ -1018,6 +1487,8 @@ def main(record_on_start=False):
                     request_hand_calibration("open")
                 elif key in (ord("f"), ord("F")):
                     request_hand_calibration("fist")
+                elif key in (ord("w"), ord("W")):
+                    start_waist_calibration()
         except Exception as exc:
             print(f"\nError in webcam/MediaPipe vision pipeline: {exc}")
             running = False
@@ -1043,6 +1514,8 @@ def main(record_on_start=False):
             request_hand_calibration("open")
         elif key in (70, 102):  # F / f
             request_hand_calibration("fist")
+        elif key in (87, 119):  # W / w
+            start_waist_calibration()
 
     print("\n=== POSE-TO-MUJOCO CONTROL STARTED (PART 2 - BILATERAL) ===")
     print("Controls:")
@@ -1051,6 +1524,7 @@ def main(record_on_start=False):
     print("  - Press 'R' (in MuJoCo viewer or webcam window) to start/stop CSV recording")
     print("  - Press 'O' in webcam window to capture OPEN hand calibration for detected hand(s)")
     print("  - Press 'F' in webcam window to capture FIST hand calibration for detected hand(s)")
+    print("  - Press 'W' (in MuJoCo viewer or webcam window) to calibrate waist neutral yaw")
     print("  - Press 'q' in webcam window or ESC in MuJoCo viewer to exit\n")
 
     vision_t = threading.Thread(target=vision_thread, daemon=True)
@@ -1059,14 +1533,19 @@ def main(record_on_start=False):
     # Load hand calibration
     hand_calibration = load_hand_calibration()
 
-    # Hand trackers for both hands
+    # Hand trackers + multi-frame calibration session
     right_hand_tracker = HandTracker("Right", hand_calibration["right_open"], hand_calibration["right_fist"])
     left_hand_tracker = HandTracker("Left", hand_calibration["left_open"], hand_calibration["left_fist"])
+    hand_cal_session = HandCalibrationSession()
 
     # Bilateral tracking state
     last_print = 0.0
     last_world_landmarks = None
     last_record_time = 0.0
+    # Waist tracking state (initialized before loop for when no vision data yet)
+    waist_yaw_target = 0.0
+    waist_yaw_raw = 0.0
+    waist_valid = False
 
     with mujoco.viewer.launch_passive(controller.model, controller.data, key_callback=key_callback) as viewer:
         viewer.cam.distance = 2.5
@@ -1089,13 +1568,19 @@ def main(record_on_start=False):
             if latest_payload is not None:
                 (world_landmarks, valid_right, valid_left,
                  right_hand_landmarks, left_hand_landmarks,
-                 right_hand_detected, left_hand_detected) = latest_payload
+                 right_hand_detected, left_hand_detected,
+                 ran_hand_det,
+                 waist_yaw_raw, waist_valid) = latest_payload
 
                 if world_landmarks is not None:
                     last_world_landmarks = world_landmarks
 
+                # Update waist tracker before arm compensation so arm compensation uses calibrated/smoothed waist
+                waist_tracker.update(waist_yaw_raw, now, waist_valid)
+                waist_yaw_target = waist_tracker.get_target()
+
                 if calibration_requested and world_landmarks is not None and valid_right and valid_left:
-                    neutral_offsets = compute_calibration_offsets(world_landmarks)
+                    neutral_offsets = compute_calibration_offsets(world_landmarks, waist_yaw=waist_yaw_target)
                     if save_calibration(neutral_offsets):
                         print("[CALIBRATION] Success! Natural arms-at-side pose calibrated (both arms).")
                     else:
@@ -1111,60 +1596,51 @@ def main(record_on_start=False):
                         valid_left,
                         now,
                         neutral_offsets=neutral_offsets,
+                        waist_yaw=waist_yaw_target,
                     )
 
-                # Update hand trackers
-                # Only process hand landmarks if corresponding arm is being tracked (has valid pose wrist)
+                # Handle waist calibration capture when visible
+                if waist_calibration_requested and waist_valid:
+                    # Use current raw waist yaw as neutral offset; next update() yields relative ~0.0 rad
+                    new_neutral = waist_yaw_raw
+                    waist_calibration = {"neutral_waist_yaw": new_neutral}
+                    if save_waist_calibration(waist_calibration):
+                        waist_tracker.neutral_offset = new_neutral
+                        waist_tracker.update(waist_yaw_raw, now, True)
+                        waist_yaw_target = waist_tracker.get_target()
+                        print(f"[WAIST CALIBRATION] Success! Neutral waist yaw set to {np.degrees(new_neutral):+.1f} deg.")
+                        with hud_lock:
+                            hud_state["waist_cal_hud"] = f"WAIST CAL SAVED: neutral={np.degrees(new_neutral):+.1f} deg"
+                            hud_state["waist_cal_until"] = now + 2.5
+                    else:
+                        print("[WAIST CALIBRATION] Failed to write calibration file.")
+                        with hud_lock:
+                            hud_state["waist_cal_hud"] = "WAIST CAL FAILED: write error"
+                            hud_state["waist_cal_until"] = now + 2.5
+                    waist_calibration_requested = False
+                    with hud_lock:
+                        hud_state["waist_calibrating"] = False
+
+                # Update hand trackers (only process EMA on fresh detection frames)
                 if right_hand_detected and right_hand_landmarks is not None and valid_right:
-                    # Get right wrist position from world landmarks for matching
                     right_wrist_pos = get_landmark_3d(world_landmarks, RIGHT_WRIST) if world_landmarks is not None else None
-                    right_hand_tracker.update(right_hand_landmarks, right_wrist_pos, now)
+                    right_hand_tracker.update(right_hand_landmarks, right_wrist_pos, now, process_this_frame=ran_hand_det)
+                else:
+                    right_hand_tracker.update(None, None, now, process_this_frame=True)
 
                 if left_hand_detected and left_hand_landmarks is not None and valid_left:
                     left_wrist_pos = get_landmark_3d(world_landmarks, LEFT_WRIST) if world_landmarks is not None else None
-                    left_hand_tracker.update(left_hand_landmarks, left_wrist_pos, now)
-
-                # Handle hand tracking timeout (hold last position if lost)
-                if not right_hand_detected:
-                    right_hand_tracker.update(None, None, now, process_this_frame=True)
-                if not left_hand_detected:
+                    left_hand_tracker.update(left_hand_landmarks, left_wrist_pos, now, process_this_frame=ran_hand_det)
+                else:
                     left_hand_tracker.update(None, None, now, process_this_frame=True)
 
-                # Handle hand calibration capture (O/F keys) and persist to disk
-                hand_cal_changed = False
-                with hud_lock:
-                    if hud_state.get("r_capture_open", False):
-                        if right_hand_detected and right_hand_tracker.last_closedness is not None:
-                            right_hand_tracker.open_cal = right_hand_tracker.last_closedness
-                            hand_cal_changed = True
-                            print(f"\n[HAND CAL] Right hand OPEN calibrated: {right_hand_tracker.open_cal:.3f}")
-                        hud_state["r_capture_open"] = False
-                    if hud_state.get("r_capture_fist", False):
-                        if right_hand_detected and right_hand_tracker.last_closedness is not None:
-                            right_hand_tracker.fist_cal = right_hand_tracker.last_closedness
-                            hand_cal_changed = True
-                            print(f"\n[HAND CAL] Right hand FIST calibrated: {right_hand_tracker.fist_cal:.3f}")
-                        hud_state["r_capture_fist"] = False
-                    if hud_state.get("l_capture_open", False):
-                        if left_hand_detected and left_hand_tracker.last_closedness is not None:
-                            left_hand_tracker.open_cal = left_hand_tracker.last_closedness
-                            hand_cal_changed = True
-                            print(f"\n[HAND CAL] Left hand OPEN calibrated: {left_hand_tracker.open_cal:.3f}")
-                        hud_state["l_capture_open"] = False
-                    if hud_state.get("l_capture_fist", False):
-                        if left_hand_detected and left_hand_tracker.last_closedness is not None:
-                            left_hand_tracker.fist_cal = left_hand_tracker.last_closedness
-                            hand_cal_changed = True
-                            print(f"\n[HAND CAL] Left hand FIST calibrated: {left_hand_tracker.fist_cal:.3f}")
-                        hud_state["l_capture_fist"] = False
-
-                if hand_cal_changed:
-                    save_hand_calibration({
-                        "right_open": right_hand_tracker.open_cal,
-                        "right_fist": right_hand_tracker.fist_cal,
-                        "left_open": left_hand_tracker.open_cal,
-                        "left_fist": left_hand_tracker.fist_cal,
-                    })
+                if hand_cal_session.active and ran_hand_det:
+                    hand_cal_session.add_samples(
+                        right_hand_tracker.last_closedness,
+                        left_hand_tracker.last_closedness,
+                        bool(right_hand_detected and valid_right),
+                        bool(left_hand_detected and valid_left),
+                    )
 
                 with hud_lock:
                     hud_state["r_tracking_valid"] = tracker.right.tracking_active
@@ -1205,23 +1681,57 @@ def main(record_on_start=False):
                         hud_state["l_pitch_deg"] = np.degrees(tracker.left.smoothed["left_shoulder_pitch_joint"])
                         hud_state["l_roll_deg"] = np.degrees(tracker.left.smoothed["left_shoulder_roll_joint"])
                         hud_state["l_elbow_deg"] = np.degrees(tracker.left.smoothed["left_elbow_joint"])
+                    # Waist HUD
+                    hud_state["waist_yaw_deg"] = np.degrees(waist_yaw_raw) if waist_valid else 0.0
+                    hud_state["waist_target_deg"] = np.degrees(waist_yaw_target)
+                    hud_state["waist_tracking_valid"] = waist_tracker.tracking_active
 
-            # Also treat stale vision stream (>0.5s without valid landmarks) as tracking lost per arm
+            # Multi-frame (~1.0s) O/F hand calibration state machine & persistence
+            with hud_lock:
+                pending_hand_mode = hud_state.pop("pending_hand_cal_mode", None)
+            if pending_hand_mode is not None:
+                hand_cal_session.start(pending_hand_mode, now)
+
+            cal_result = hand_cal_session.step(now, right_hand_tracker, left_hand_tracker)
+            with hud_lock:
+                hud_state["hand_cal_hud"] = hand_cal_session.get_hud_text(now)
+                if cal_result is not None:
+                    hud_state["r_open_cal"] = right_hand_tracker.open_cal
+                    hud_state["r_fist_cal"] = right_hand_tracker.fist_cal
+                    hud_state["l_open_cal"] = left_hand_tracker.open_cal
+                    hud_state["l_fist_cal"] = left_hand_tracker.fist_cal
+
+            # Also treat stale vision stream (>0.5s without valid landmarks) as tracking lost per arm & waist
             r_timed_out, l_timed_out = tracker.check_timeouts(now, timeout_sec=0.5)
-            if r_timed_out or l_timed_out:
+            w_timed_out = waist_tracker.check_timeout(now, timeout_sec=0.5)
+            if r_timed_out or l_timed_out or w_timed_out:
                 with hud_lock:
                     if r_timed_out:
                         hud_state["r_tracking_valid"] = False
                     if l_timed_out:
                         hud_state["l_tracking_valid"] = False
+                    if w_timed_out:
+                        hud_state["waist_tracking_valid"] = False
 
-            # Handle calibration timeout if no valid pose arrived
+            # Handle arm calibration timeout even if no frames arrive
             if calibration_requested and now > calibration_deadline:
                 calibration_requested = False
                 with hud_lock:
                     hud_state["calibrating"] = False
                 print(
                     f"\n[CALIBRATION] Failed: both arms were not clearly visible within "
+                    f"{CALIBRATION_TIMEOUT_SEC:.1f}s. Keeping previous calibration."
+                )
+
+            # Handle waist calibration timeout even if no frames arrive
+            if waist_calibration_requested and now > waist_calibration_deadline:
+                waist_calibration_requested = False
+                with hud_lock:
+                    hud_state["waist_calibrating"] = False
+                    hud_state["waist_cal_hud"] = "WAIST CAL TIMEOUT: torso not visible"
+                    hud_state["waist_cal_until"] = now + 2.5
+                print(
+                    f"\n[WAIST CALIBRATION] Failed: torso not clearly visible within "
                     f"{CALIBRATION_TIMEOUT_SEC:.1f}s. Keeping previous calibration."
                 )
 
@@ -1233,8 +1743,8 @@ def main(record_on_start=False):
             right_arm_targets = {**tracker.right.smoothed, **right_gripper_targets}
             left_arm_targets = {**tracker.left.smoothed, **left_gripper_targets}
 
-            # Step physics (controls both arms + grippers + stabilizes legs, waist)
-            controller.step(right_arm_targets, left_arm_targets)
+            # Step physics (controls both arms + grippers + waist + stabilizes legs)
+            controller.step(right_arm_targets, left_arm_targets, waist_target=waist_yaw_target)
             viewer.sync()
 
             # Log CSV at ~30 Hz when recording is enabled
@@ -1257,6 +1767,10 @@ def main(record_on_start=False):
                     right_fist_cal=right_hand_tracker.fist_cal,
                     left_open_cal=left_hand_tracker.open_cal,
                     left_fist_cal=left_hand_tracker.fist_cal,
+                    waist_yaw_raw=waist_yaw_raw if waist_valid else None,
+                    waist_yaw_target=waist_yaw_target,
+                    waist_tracking_active=waist_tracker.tracking_active,
+                    waist_neutral_offset=waist_tracker.neutral_offset,
                 )
                 last_record_time = now
 
@@ -1265,17 +1779,20 @@ def main(record_on_start=False):
                 l_tag = "TRACKING" if tracker.left.tracking_active else "LOST"
                 r_hand_tag = "DETECTED" if right_hand_tracker.tracking_active else "LOST"
                 l_hand_tag = "DETECTED" if left_hand_tracker.tracking_active else "LOST"
+                waist_tag = "TRACKING" if waist_tracker.tracking_active else "LOST"
                 # Calculate gripper percentage (0% = open, 100% = closed)
                 r_grip_pct = (right_hand_tracker.smoothed_gripper_pos - GRIPPER_OPEN_POS) / (GRIPPER_CLOSED_POS - GRIPPER_OPEN_POS) * 100
                 l_grip_pct = (left_hand_tracker.smoothed_gripper_pos - GRIPPER_OPEN_POS) / (GRIPPER_CLOSED_POS - GRIPPER_OPEN_POS) * 100
                 r_grip_pct = np.clip(r_grip_pct, 0, 100)
                 l_grip_pct = np.clip(l_grip_pct, 0, 100)
+                waist_yaw_deg = np.degrees(waist_yaw_target)
                 print(
-                    f"\r[R:{r_tag:8s} L:{l_tag:8s}] "
+                    f"\r[R:{r_tag:8s} L:{l_tag:8s} W:{waist_tag:8s}] "
                     f"R: pitch={tracker.right.smoothed['right_shoulder_pitch_joint']:+.3f} roll={tracker.right.smoothed['right_shoulder_roll_joint']:+.3f} elbow={tracker.right.smoothed['right_elbow_joint']:+.3f} "
                     f"hand={r_hand_tag} closed={right_hand_tracker.smoothed_closedness:.2f}({right_hand_tracker.open_cal:.2f}/{right_hand_tracker.fist_cal:.2f}) grip={r_grip_pct:.0f}% "
                     f"L: pitch={tracker.left.smoothed['left_shoulder_pitch_joint']:+.3f} roll={tracker.left.smoothed['left_shoulder_roll_joint']:+.3f} elbow={tracker.left.smoothed['left_elbow_joint']:+.3f} "
-                    f"hand={l_hand_tag} closed={left_hand_tracker.smoothed_closedness:.2f}({left_hand_tracker.open_cal:.2f}/{left_hand_tracker.fist_cal:.2f}) grip={l_grip_pct:.0f}%",
+                    f"hand={l_hand_tag} closed={left_hand_tracker.smoothed_closedness:.2f}({left_hand_tracker.open_cal:.2f}/{left_hand_tracker.fist_cal:.2f}) grip={l_grip_pct:.0f}% "
+                    f"WAIST: target={waist_yaw_deg:+.1f} deg",
                     end="",
                     flush=True,
                 )

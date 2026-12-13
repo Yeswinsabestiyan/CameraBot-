@@ -16,6 +16,7 @@ from unittest import mock
 
 import mujoco
 import numpy as np
+import pytest
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -76,6 +77,14 @@ from pose_to_mujoco import (  # noqa: E402
     CSV_HEADER,
 )
 from replay_session import load_recording, replay  # noqa: E402
+
+
+@pytest.fixture(scope="function")
+def controller():
+    """Create a fresh G1RobotController for each test."""
+    ctrl = G1RobotController()
+    yield ctrl
+    # Cleanup if needed
 
 
 class FakeLandmark:
@@ -1528,6 +1537,927 @@ def test_replay_with_new_csv_format():
         print("  PASS: Replay works with enhanced CSV format including calibration and gripper targets")
 
 
+def test_stable_hand_calibration_session():
+    """Test W: Multi-frame O/F calibration, noisy sample rejection, independent hands, insufficient samples."""
+    print("\n=== W. STABLE MULTI-FRAME HAND CALIBRATION ===")
+    from pose_to_mujoco import HandCalibrationSession, robust_closedness_average
+    from g1_common import load_hand_calibration, save_hand_calibration
+
+    # 1. Noisy sample rejection (trimmed mean / median)
+    noisy_open = [0.14, 0.15, 0.16, 0.15, 0.99, 0.14, 0.00]
+    avg_open = robust_closedness_average(noisy_open)
+    assert avg_open is not None and abs(avg_open - 0.15) < 0.02, f"Outlier leaked into trimmed mean: {avg_open}"
+    assert robust_closedness_average([0.1, 0.2]) is None, "Fewer than min_samples must return None"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cal_path = os.path.join(tmpdir, "hand_cal.json")
+        r_tracker = HandTracker("Right", 0.15, 0.85)
+        l_tracker = HandTracker("Left", 0.15, 0.85)
+        session = HandCalibrationSession(duration_sec=1.0, min_samples=3)
+
+        # 2. Insufficient samples -> preserves previous calibration
+        t0 = 10.0
+        session.start("open", t0)
+        session.add_samples(0.05, 0.06, True, True)
+        session.add_samples(0.05, 0.06, True, True)
+        res_insufficient = session.step(t0 + 1.05, r_tracker, l_tracker, save_fn=lambda d: save_hand_calibration(d, cal_path))
+        assert res_insufficient is not None and not res_insufficient["saved"]
+        assert r_tracker.open_cal == 0.15 and l_tracker.open_cal == 0.15
+        assert not os.path.exists(cal_path)
+
+        # 3. Independent right-only calibration over ~1s with noisy spike
+        session.start("open", 20.0)
+        for idx, val in enumerate([0.08, 0.09, 0.95, 0.08, 0.07, 0.08]):
+            session.add_samples(val, 0.50, True, False)  # Left hidden
+            assert session.step(20.0 + idx * 0.1, r_tracker, l_tracker, save_fn=lambda d: save_hand_calibration(d, cal_path)) is None
+        res_r = session.step(21.05, r_tracker, l_tracker, save_fn=lambda d: save_hand_calibration(d, cal_path))
+        assert res_r["updated_right"] and not res_r["updated_left"] and res_r["saved"]
+        assert abs(r_tracker.open_cal - 0.08) < 0.02
+        assert l_tracker.open_cal == 0.15  # Left preserved
+
+        # 4. Left-only fist calibration over ~1s -> saves independently to JSON
+        session.start("fist", 30.0)
+        for val in [0.90, 0.10, 0.92, 0.91, 0.90]:
+            session.add_samples(0.20, val, False, True)  # Right hidden
+        res_l = session.step(31.05, r_tracker, l_tracker, save_fn=lambda d: save_hand_calibration(d, cal_path))
+        assert res_l["updated_left"] and not res_l["updated_right"] and res_l["saved"]
+        assert abs(l_tracker.fist_cal - 0.9067) < 0.02
+        assert r_tracker.fist_cal == 0.85  # Right fist preserved
+
+        loaded = load_hand_calibration(cal_path)
+        assert abs(loaded["right_open"] - r_tracker.open_cal) < 1e-6
+        assert abs(loaded["left_fist"] - l_tracker.fist_cal) < 1e-6
+
+    print("  PASS: Robust multi-frame O/F calibration, outlier rejection, and persistence verified")
+
+
+def test_one_to_one_hand_matching():
+    """Test X: One-to-one hand-to-arm assignment, ambiguity rejection, mirrored labels, crossing hysteresis."""
+    print("\n=== X. ONE-TO-ONE HAND-TO-ARM MATCHING ===")
+    from pose_to_mujoco import assign_hands_to_wrists
+
+    r_hand = make_hand_landmarks(open_hand=True)
+    l_hand = make_hand_landmarks(open_hand=False)
+    r_wrist = (800, 400)
+    l_wrist = (400, 400)
+
+    # 1. Normal bilateral one-to-one assignment (mirrored labels: Left -> right wrist, Right -> left wrist)
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(r_hand, "Left", (810, 405)), (l_hand, "Right", (395, 405))],
+        r_wrist, l_wrist,
+    )
+    assert matched_r is r_hand and matched_l is l_hand
+
+    # 2. Two hands both near right wrist, left wrist far -> NEVER assign both to same arm, pick closest
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(r_hand, "Left", (805, 400)), (l_hand, "Right", (840, 400))],
+        r_wrist, l_wrist,
+    )
+    assert matched_r is r_hand and matched_l is None
+
+    # 3. One hand only -> assigns to closer wrist
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(l_hand, "Right", (415, 405))],
+        r_wrist, l_wrist,
+    )
+    assert matched_r is None and matched_l is l_hand
+
+    # 4. Ambiguous single hand equidistant between two close wrists -> reject (None, None)
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(r_hand, "Unknown", (500, 400))],
+        (540, 400), (460, 400),
+    )
+    assert matched_r is None and matched_l is None
+
+    # 5. Mirrored webcam extended threshold (170px > 150px base, < 200px label threshold)
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(r_hand, "Left", (970, 400))],
+        r_wrist, l_wrist,
+    )
+    assert matched_r is r_hand and matched_l is None
+    # Opposite mirrored label at 170px must NOT match right wrist
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(r_hand, "Right", (970, 400))],
+        r_wrist, l_wrist,
+    )
+    assert matched_r is None and matched_l is None
+
+    # 6. Crossing / close wrists with temporal continuity keeps existing assignment instead of swapping
+    prev = {"right": (590, 400), "left": (610, 400)}
+    matched_r, matched_l = assign_hands_to_wrists(
+        [(r_hand, "Unknown", (595, 400)), (l_hand, "Unknown", (605, 400))],
+        (600, 400), (600, 400),
+        prev_assignments=prev,
+    )
+    assert matched_r is r_hand and matched_l is l_hand
+
+    print("  PASS: 1-to-1 assignment, single-hand, ambiguity rejection, mirrored labels, and crossing hysteresis verified")
+
+
+def test_adaptive_hand_detection_schedule():
+    """Test Y: Adaptive every-2nd-frame scheduling below 25 FPS and stale cache expiry."""
+    print("\n=== Y. ADAPTIVE HAND DETECTION & STALE CACHE EXPIRY ===")
+    from pose_to_mujoco import AdaptiveHandDetector
+
+    sched = AdaptiveHandDetector(
+        fps_low_threshold=25.0,
+        fps_high_threshold=28.0,
+        low_fps_frames=5,
+        high_fps_frames=5,
+        max_cache_age_sec=0.25,
+    )
+    assert sched.every_second_frame is False
+
+    # Consistently below 25 FPS -> enables every-2nd-frame
+    for _ in range(5):
+        sched.observe_fps(16.0)
+    assert sched.every_second_frame is True
+    assert sched.should_run_detection(0) is True
+    assert sched.should_run_detection(1) is False
+    assert sched.should_run_detection(2) is True
+
+    # Reuse valid cached landmarks on skipped frame while fresh
+    r_hand = make_hand_landmarks(open_hand=True)
+    sched.update_cache(10.0, r_hand, None)
+    rh, lh, r_det, l_det = sched.get_cached(10.06)
+    assert rh is r_hand and lh is None and r_det is True and l_det is False
+
+    # Do not reuse stale landmarks past max_cache_age_sec -> tracking loss triggers
+    rh, lh, r_det, l_det = sched.get_cached(10.30)
+    assert rh is None and lh is None and r_det is False and l_det is False
+
+    # Missed detection clears cache immediately
+    sched.update_cache(11.0, r_hand, None)
+    sched.update_cache(11.05, None, None)
+    rh, lh, r_det, l_det = sched.get_cached(11.06)
+    assert rh is None and r_det is False
+
+    # Consistently >= 28 FPS restores every-frame detection
+    for _ in range(5):
+        sched.observe_fps(30.0)
+    assert sched.every_second_frame is False
+
+    print("  PASS: Adaptive <25 FPS scheduling, cache reuse, stale expiry, and recovery verified")
+
+
+# =====================================================================
+# STAGE 3: G1 WAIST YAW TRACKING TESTS
+# =====================================================================
+
+def make_waist_landmarks(shoulder_vec_x, shoulder_vec_z, hip_vec_x, hip_vec_z):
+    """Create fake world landmarks for waist yaw testing.
+    Mirrored MediaPipe indices:
+      11=user right shoulder, 12=user left shoulder
+      23=user right hip,      24=user left hip
+    Frame: +X right, +Y down, -Z forward toward camera (+Z away).
+
+    Args:
+        shoulder_vec_x, shoulder_vec_z: Vector from user's left to right shoulder in X-Z plane
+        hip_vec_x, hip_vec_z: Vector from user's left to right hip in X-Z plane
+    """
+    lms = [FakeLandmark(0, 0, 0) for _ in range(33)]
+    # Shoulders at Y=0, hips at Y=+0.5 (+Y is down)
+    lms[11] = FakeLandmark(shoulder_vec_x / 2, 0.0, shoulder_vec_z / 2)      # user RIGHT shoulder
+    lms[12] = FakeLandmark(-shoulder_vec_x / 2, 0.0, -shoulder_vec_z / 2)    # user LEFT shoulder
+    lms[23] = FakeLandmark(hip_vec_x / 2, 0.5, hip_vec_z / 2)                # user RIGHT hip (23)
+    lms[24] = FakeLandmark(-hip_vec_x / 2, 0.5, -hip_vec_z / 2)              # user LEFT hip (24)
+    return lms
+
+
+def test_waist_yaw_from_landmarks_validity():
+    """Test 1: compute_waist_yaw_from_landmarks returns valid angle and MuJoCo-aligned sign."""
+    print("\n=== STAGE 3 - Test 1: WAIST YAW FROM LANDMARKS VALIDITY ===")
+    from g1_common import compute_waist_yaw_from_landmarks
+
+    # Facing forward toward camera: both L->R vectors point along +X (0, 0 z)
+    lms = make_waist_landmarks(0.4, 0.0, 0.3, 0.0)
+    yaw = compute_waist_yaw_from_landmarks(lms)
+    assert yaw is not None, "Forward pose should yield valid yaw"
+    assert abs(yaw) < 1e-6, f"Forward pose yaw should be 0, got {yaw:.6f}"
+
+    # User turned LEFT (CCW from above, matching MuJoCo waist_yaw_joint +Z axis):
+    # right shoulder (11) moves forward (-z), left shoulder (12) moves back (+z)
+    # => shoulder_vec = (+0.4*cos(th), -0.4*sin(th)) => atan2(-(-0.4*sin), +0.4*cos) = +pi/4
+    lms = make_waist_landmarks(0.28, -0.28, 0.3, 0.0)
+    yaw_left = compute_waist_yaw_from_landmarks(lms)
+    assert yaw_left is not None, "Left rotation should yield valid yaw"
+    assert yaw_left > 0.1, f"Left rotation should give positive yaw (+Z_robot), got {yaw_left:.3f}"
+    assert abs(yaw_left - np.pi / 4.0) < 0.02, f"Expected +pi/4, got {yaw_left:.4f}"
+
+    # User turned RIGHT (CW from above):
+    # right shoulder moves back (+z), left shoulder moves forward (-z) => -pi/4
+    lms = make_waist_landmarks(0.28, 0.28, 0.3, 0.0)
+    yaw_right = compute_waist_yaw_from_landmarks(lms)
+    assert yaw_right is not None, "Right rotation should yield valid yaw"
+    assert yaw_right < -0.1, f"Right rotation should give negative yaw (-Z_robot), got {yaw_right:.3f}"
+    assert abs(yaw_right + np.pi / 4.0) < 0.02, f"Expected -pi/4, got {yaw_right:.4f}"
+
+    # Whole-body turn (shoulders and hips turn together by +pi/4) -> relative twist = 0
+    lms = make_waist_landmarks(0.28, -0.28, 0.21, -0.21)
+    yaw_same = compute_waist_yaw_from_landmarks(lms)
+    assert yaw_same is not None and abs(yaw_same) < 1e-6, f"Aligned shoulders+hips should give 0 twist, got {yaw_same}"
+
+    # No world landmarks -> None
+    assert compute_waist_yaw_from_landmarks(None) is None
+
+    # Missing / degenerate required landmarks -> None
+    lms = [FakeLandmark(0, 0, 0) for _ in range(33)]
+    lms[11] = None
+    assert compute_waist_yaw_from_landmarks(lms) is None
+
+    print("  PASS: Waist yaw computation returns accurate MuJoCo-aligned angles")
+
+
+def test_waist_deadband_behavior():
+    """Test 2: Deadband prevents jitter around zero yaw."""
+    print("\n=== STAGE 3 - Test 2: WAIST DEADBAND BEHAVIOR ===")
+    from g1_common import WaistTracker
+
+    tracker = WaistTracker()
+    tracker.neutral_offset = 0.0
+    tracker.deadband = 0.05  # 50mrad deadband
+    tracker.ema_alpha = 1.0  # Disable EMA for this test
+
+    # Small yaw within deadband -> should be rejected (held)
+    tracker.update(0.03, 0.0, True)
+    assert tracker.get_relative_target() == 0.0, f"0.03 rad within deadband should be held at 0, got {tracker.get_relative_target():.3f}"
+
+    tracker.update(-0.04, 0.03, True)
+    assert tracker.get_relative_target() == 0.0, f"-0.04 rad within deadband should be held at 0, got {tracker.get_relative_target():.3f}"
+
+    # Yaw exceeding deadband -> should update
+    tracker.update(0.06, 0.06, True)
+    assert tracker.get_relative_target() == 0.06, f"0.06 rad exceeds deadband, should update to 0.06, got {tracker.get_relative_target():.3f}"
+
+    tracker.update(-0.07, 0.01, True)
+    assert tracker.get_relative_target() == -0.07, f"-0.07 rad exceeds deadband, should update to -0.07, got {tracker.get_relative_target():.3f}"
+
+    print("  PASS: Deadband correctly filters small movements around zero")
+
+
+def test_waist_ema_smoothing():
+    """Test 3: EMA smoothing reduces high-frequency noise."""
+    print("\n=== STAGE 3 - Test 3: WAIST EMA SMOOTHING ===")
+    from g1_common import WaistTracker
+
+    tracker = WaistTracker()
+    tracker.neutral_offset = 0.0
+    tracker.deadband = 0.0
+    tracker.ema_alpha = 0.3
+    tracker.max_speed = 100.0  # Disable rate limit
+
+    # Simulate noisy signal around 0.5 rad
+    noisy_inputs = [0.5, 0.52, 0.48, 0.51, 0.49, 0.505, 0.495]
+    outputs = []
+    for i, val in enumerate(noisy_inputs):
+        tracker.update(val, i * 0.033, True)
+        outputs.append(tracker.get_relative_target())
+
+    # First output should be close to first input (initialized)
+    assert abs(outputs[0] - 0.5) < 0.01
+
+    # Last output should be close to average (~0.5) with less variation than input
+    input_std = np.std(noisy_inputs)
+    output_std = np.std(outputs)
+    assert output_std < input_std * 0.8, f"EMA should reduce noise: input_std={input_std:.4f}, output_std={output_std:.4f}"
+
+    # Converges to steady state
+    for _ in range(30):
+        tracker.update(0.5, 1.0 + _ * 0.033, True)
+    assert abs(tracker.get_relative_target() - 0.5) < 0.01
+
+    print(f"  PASS: EMA smoothing reduces noise (input_std={input_std:.4f}, output_std={output_std:.4f})")
+
+
+def test_waist_rate_limiting():
+    """Test 4: Rate limiting prevents joint velocity spikes."""
+    print("\n=== STAGE 3 - Test 4: WAIST RATE LIMITING ===")
+    from g1_common import WaistTracker
+
+    tracker = WaistTracker()
+    tracker.neutral_offset = 0.0
+    tracker.deadband = 0.0
+    tracker.ema_alpha = 1.0  # Disable EMA
+    tracker.max_speed = 1.0  # 1 rad/sec limit
+
+    # Large step in 0.033s (30 FPS) -> should be limited
+    # Start at t=1.0 so prev_time > 0 for rate limiting
+    tracker.update(0.0, 1.0, True)
+    tracker.update(1.0, 1.033, True)  # Try to jump 1 rad in 33ms
+    # Max change = 1.0 * 0.033 = 0.033 rad
+    assert abs(tracker.get_relative_target() - 0.033) < 0.001, f"Rate limited to 0.033, got {tracker.get_relative_target():.4f}"
+
+    # Continue updating - should gradually approach target
+    for i in range(10):
+        tracker.update(1.0, 1.066 + i * 0.033, True)
+    assert tracker.get_relative_target() < 1.0, "Should not instantly reach target due to rate limit"
+    assert tracker.get_relative_target() > 0.3, "Should be approaching target"
+    assert tracker.get_relative_target() < 0.5, f"Should be around 0.36 after 0.33s, got {tracker.get_relative_target():.3f}"
+
+    # Also test rate limiting combined with default EMA smoothing (ema_alpha=0.25)
+    smoothed_tracker = WaistTracker()
+    smoothed_tracker.deadband = 0.0
+    smoothed_tracker.update(0.0, 1.0, True)
+    smoothed_tracker.update(1.0, 1.05, True)  # max_speed=2.0 -> step <= 0.1 rad, smoothed <= 0.025
+    assert 0.0 < smoothed_tracker.get_target() <= 0.025 + 1e-6
+
+    print("  PASS: Rate limiting prevents velocity spikes with and without EMA")
+
+
+def test_waist_hold_on_loss():
+    """Test 5: Waist tracker holds last valid yaw past >0.5s tracking-loss timeout and resumes cleanly."""
+    print("\n=== STAGE 3 - Test 5: WAIST HOLD ON LOSS (>0.5s TIMEOUT) ===")
+    from g1_common import WaistTracker
+
+    tracker = WaistTracker()
+    tracker.neutral_offset = 0.0
+    tracker.deadband = 0.0
+    tracker.ema_alpha = 1.0
+    tracker.max_speed = 100.0
+
+    # Track active target
+    tracker.update(0.5, 1.0, True)
+    tracker.update(0.5, 1.033, True)
+    assert tracker.tracking_active is True
+    assert tracker.get_target() == 0.5
+
+    # Brief loss (<0.5s): still active, holds last valid
+    tracker.update(None, 1.2, False)
+    assert tracker.tracking_active is True
+    assert tracker.get_target() == 0.5
+
+    # Prolonged loss (>0.5s since last_valid_time=1.033): triggers TRACKING LOST
+    tracker.update(None, 1.6, False)
+    assert tracker.tracking_active is False, "Should transition to tracking_active=False after >0.5s"
+    assert tracker.was_tracking_lost is True
+    assert tracker.get_target() == 0.5, "Should hold last valid yaw after timeout"
+
+    # check_timeout() helper when stream goes silent
+    tracker2 = WaistTracker()
+    tracker2.update(0.4, 2.0, True)
+    assert tracker2.check_timeout(2.2, timeout_sec=0.5) is False
+    assert tracker2.check_timeout(2.6, timeout_sec=0.5) is True
+    assert tracker2.tracking_active is False
+    assert abs(tracker2.get_target() - 0.4) < 1e-6
+
+    # Resume after timeout -> re-activates smoothly with new value
+    tracker.update(0.2, 1.7, True)
+    assert tracker.tracking_active is True
+    assert tracker.was_tracking_lost is False
+    assert tracker.get_target() == 0.2, "Should resume tracking with new value"
+
+    print("  PASS: Waist tracker holds past >0.5s timeout and resumes cleanly")
+
+
+def test_waist_calibration_save_load():
+    """Test 6: Waist calibration save/load roundtrip and invalid JSON resilience."""
+    print("\n=== STAGE 3 - Test 6: WAIST CALIBRATION SAVE/LOAD ===")
+    import tempfile
+    import os
+    from g1_common import load_waist_calibration, save_waist_calibration, DEFAULT_WAIST_CALIBRATION
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cal_path = os.path.join(tmpdir, "waist_cal.json")
+
+        # Save custom calibration
+        custom_cal = {"neutral_waist_yaw": 0.15}
+        assert save_waist_calibration(custom_cal, calibration_file=cal_path)
+        assert os.path.exists(cal_path)
+
+        # Load and verify
+        loaded = load_waist_calibration(calibration_file=cal_path)
+        assert abs(loaded["neutral_waist_yaw"] - 0.15) < 1e-6
+
+        # Invalid JSON resilience
+        bad_path = os.path.join(tmpdir, "bad_waist.json")
+        with open(bad_path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        fallback = load_waist_calibration(calibration_file=bad_path)
+        assert fallback == DEFAULT_WAIST_CALIBRATION
+
+        # Non-finite JSON resilience
+        nan_path = os.path.join(tmpdir, "nan_waist.json")
+        with open(nan_path, "w", encoding="utf-8") as f:
+            f.write('{"neutral_waist_yaw": "nan"}')
+        fallback2 = load_waist_calibration(calibration_file=nan_path)
+        assert fallback2 == DEFAULT_WAIST_CALIBRATION
+
+    print("  PASS: Waist calibration save/load roundtrip and invalid JSON resilience")
+
+
+def _rotate_point_mp_left(pt, theta):
+    """Simulate physically rotating a mirrored MediaPipe point by torso yaw +theta (LEFT turn)."""
+    # +theta around +Z_robot (left turn) maps (+1, 0) robot forward -> (cos th, sin th)
+    # In mirrored MP (+x right, -z forward): x' = x*cos(th) + z*sin(th), z' = -x*sin(th) + z*cos(th)
+    c, s = np.cos(theta), np.sin(theta)
+    return (pt[0] * c + pt[2] * s, pt[1], -pt[0] * s + pt[2] * c)
+
+
+def test_arm_compensation_correctness():
+    """Test 7: Arm tracking cancels torso yaw cleanly (no double rotation or wrong sign) + left-arm validation."""
+    print("\n=== STAGE 3 - Test 7: EXACT ARM COMPENSATION & LEFT ARM VALIDATION ===")
+    from g1_common import (
+        DEFAULT_LEFT_ARM_HANGING,
+        compute_raw_arm_angles,
+        compute_raw_left_arm_angles,
+        compute_waist_yaw_from_landmarks,
+    )
+
+    # 1. Reference unrotated pose: BOTH arms extended straight forward (-z_mp)
+    # Right shoulder (+0.2, 0, 0), elbow (+0.2, 0, -0.28), wrist (+0.2, 0, -0.54)
+    # Left shoulder  (-0.2, 0, 0), elbow (-0.2, 0, -0.28), wrist (-0.2, 0, -0.54)
+    ref_lms = make_bilateral_world_landmarks(
+        (0.2, 0.0, 0.0), (0.2, 0.0, -0.28), (0.2, 0.0, -0.54),
+        (-0.2, 0.0, 0.0), (-0.2, 0.0, -0.28), (-0.2, 0.0, -0.54),
+    )
+    ref_right = compute_raw_arm_angles(ref_lms, waist_yaw=0.0)
+    ref_left = compute_raw_left_arm_angles(ref_lms, waist_yaw=0.0)
+    assert abs(ref_right["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 1e-4
+    assert abs(ref_left["left_shoulder_pitch_joint"] - (-np.pi / 2)) < 1e-4
+
+    # 2. Rotate upper body + arms together by theta = +0.5 rad (LEFT) and -0.5 rad (RIGHT)
+    for theta in (0.5, -0.5):
+        r_sh = _rotate_point_mp_left((0.2, 0.0, 0.0), theta)
+        r_el = _rotate_point_mp_left((0.2, 0.0, -0.28), theta)
+        r_wr = _rotate_point_mp_left((0.2, 0.0, -0.54), theta)
+        l_sh = _rotate_point_mp_left((-0.2, 0.0, 0.0), theta)
+        l_el = _rotate_point_mp_left((-0.2, 0.0, -0.28), theta)
+        l_wr = _rotate_point_mp_left((-0.2, 0.0, -0.54), theta)
+        rot_lms = make_bilateral_world_landmarks(r_sh, r_el, r_wr, l_sh, l_el, l_wr)
+        rot_lms[23] = FakeLandmark(0.15, 0.5, 0.0)   # user right hip fixed
+        rot_lms[24] = FakeLandmark(-0.15, 0.5, 0.0)  # user left hip fixed
+
+        measured_yaw = compute_waist_yaw_from_landmarks(rot_lms)
+        assert abs(measured_yaw - theta) < 1e-4, f"Expected yaw {theta}, got {measured_yaw}"
+
+        # Uncompensated should differ significantly (non-zero roll induced)
+        no_comp_r = compute_raw_arm_angles(rot_lms, waist_yaw=0.0)
+        assert abs(no_comp_r["right_shoulder_roll_joint"] - ref_right["right_shoulder_roll_joint"]) > 0.3
+
+        # Compensated must EXACTLY cancel torso rotation back to reference
+        comp_r = compute_raw_arm_angles(rot_lms, waist_yaw=measured_yaw)
+        comp_l = compute_raw_left_arm_angles(rot_lms, waist_yaw=measured_yaw)
+        for k in ("right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_elbow_joint"):
+            assert abs(comp_r[k] - ref_right[k]) < 1e-4, f"theta={theta} {k}: got {comp_r[k]} vs ref {ref_right[k]}"
+        for k in ("left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_elbow_joint"):
+            assert abs(comp_l[k] - ref_left[k]) < 1e-4, f"theta={theta} {k}: got {comp_l[k]} vs ref {ref_left[k]}"
+
+    # 3. Left arm input validation (None, NaN, Inf, zero-length forearm)
+    assert compute_raw_left_arm_angles(None) == DEFAULT_LEFT_ARM_HANGING
+    bad_nan = make_bilateral_world_landmarks(
+        (0.2, 0, 0), (0.2, 0.3, 0), (0.2, 0.6, 0),
+        (-0.2, float("nan"), 0.0), (-0.2, 0.3, 0.0), (-0.2, 0.6, 0.0),
+    )
+    assert compute_raw_left_arm_angles(bad_nan) == DEFAULT_LEFT_ARM_HANGING
+    bad_inf = make_bilateral_world_landmarks(
+        (0.2, 0, 0), (0.2, 0.3, 0), (0.2, 0.6, 0),
+        (-0.2, 0.0, 0.0), (-0.2, 0.3, float("inf")), (-0.2, 0.6, 0.0),
+    )
+    assert compute_raw_left_arm_angles(bad_inf) == DEFAULT_LEFT_ARM_HANGING
+    bad_none_coord = make_bilateral_world_landmarks(
+        (0.2, 0, 0), (0.2, 0.3, 0), (0.2, 0.6, 0),
+        (-0.2, 0.0, 0.0), (-0.2, 0.3, 0.0), (None, 0.6, 0.0),
+    )
+    assert compute_raw_left_arm_angles(bad_none_coord) == DEFAULT_LEFT_ARM_HANGING
+    zero_forearm = make_bilateral_world_landmarks(
+        (0.2, 0, 0), (0.2, 0.3, 0), (0.2, 0.6, 0),
+        (-0.2, 0.0, 0.0), (-0.2, 0.3, 0.0), (-0.2, 0.3, 0.0),
+    )
+    assert compute_raw_left_arm_angles(zero_forearm) == DEFAULT_LEFT_ARM_HANGING
+
+    print("  PASS: Exact torso cancellation (both directions & arms) + left-arm validation verified")
+
+
+def test_waist_csv_columns():
+    """Test 8: CSV recording includes waist tracking columns."""
+    print("\n=== STAGE 3 - Test 8: WAIST CSV COLUMNS ===")
+    import tempfile
+    import csv
+    import os
+    from pose_to_mujoco import SessionRecorder
+    from g1_common import G1RobotController, compute_raw_arm_angles, compute_raw_left_arm_angles, map_pose_to_joints
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = SessionRecorder(recordings_dir=tmpdir)
+        csv_path = rec.start()
+
+        # Create test data
+        lm = make_world_landmarks((0.2, 0.0, -0.3), (0.3, 0.0, -0.3), (0.4, 0.0, -0.3))
+        raw_right = compute_raw_arm_angles(lm, waist_yaw=0.2)
+        raw_left = compute_raw_left_arm_angles(lm, waist_yaw=0.2)
+
+        controller = G1RobotController()
+        targets = map_pose_to_joints(lm, controller.joint_ranges, waist_yaw=0.2)
+        tgt_right = {k: v for k, v in targets.items() if k.startswith("right_")}
+        tgt_left = {k: v for k, v in targets.items() if k.startswith("left_")}
+
+        # Log frame with waist data
+        rec.log_frame(
+            lm, raw_right, raw_left, tgt_right, tgt_left,
+            tracking_right_valid=True, tracking_left_valid=True,
+            right_gripper_targets={"right_dex1_finger_joint_1": 0.0, "right_dex1_finger_joint_2": 0.0},
+            left_gripper_targets={"left_dex1_finger_joint_1": 0.0, "left_dex1_finger_joint_2": 0.0},
+            right_closedness=0.3, left_closedness=0.4,
+            right_hand_detected=True, left_hand_detected=True,
+            right_open_cal=0.12, right_fist_cal=0.88,
+            left_open_cal=0.15, left_fist_cal=0.85,
+            waist_yaw_raw=0.2,
+            waist_yaw_target=0.18,
+            waist_tracking_active=True,
+            waist_neutral_offset=0.05,
+        )
+
+        rec.stop()
+
+        # Load and verify CSV has waist columns
+        with open(csv_path, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            header = next(reader)
+            rows = list(reader)
+
+        # Check header has waist columns
+        assert "waist_yaw_rad" in header
+        assert "waist_yaw_target_rad" in header
+        assert "waist_tracking_status" in header
+        assert "waist_neutral_offset_rad" in header
+
+        # Check row 0 has waist values
+        row0 = rows[0]
+        wy_idx = header.index("waist_yaw_rad")
+        wyt_idx = header.index("waist_yaw_target_rad")
+        wts_idx = header.index("waist_tracking_status")
+        wno_idx = header.index("waist_neutral_offset_rad")
+
+        assert abs(float(row0[wy_idx]) - 0.2) < 0.001
+        assert abs(float(row0[wyt_idx]) - 0.18) < 0.001
+        assert row0[wts_idx] == "TRACKING"
+        assert abs(float(row0[wno_idx]) - 0.05) < 0.001
+
+        # Verify replay works with new format
+        from replay_session import replay
+        replay(csv_path, speed=1.0, headless=True, settle_sec=0.5)
+
+    print("  PASS: CSV recording includes waist columns and replay works")
+
+
+def test_waist_replay_support():
+    """Test 9: Replay session applies waist targets to controller."""
+    print("\n=== STAGE 3 - Test 9: WAIST REPLAY SUPPORT ===")
+    import tempfile
+    import csv
+    import os
+    from replay_session import replay, load_recording
+    from g1_common import WAIST_YAW_JOINT
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        csv_path = os.path.join(tmpdir, "test_waist_replay.csv")
+
+        # Write CSV with waist columns (using current CSV_HEADER from pose_to_mujoco)
+        from pose_to_mujoco import CSV_HEADER
+        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+
+            # Frame 0: neutral
+            writer.writerow([
+                "0.000000",
+                # Right landmarks (12)
+                "0.2", "0.0", "-0.3", "0.3", "0.0", "-0.3", "0.4", "0.0", "-0.3",
+                "0.0", "0.0", "1.385",
+                # Left landmarks (12)
+                "-0.2", "0.0", "-0.3", "-0.3", "0.0", "-0.3", "-0.4", "0.0", "-0.3",
+                "0.0", "0.0", "1.385",
+                # Right targets (5)
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                # Left targets (5)
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                # Right gripper (2)
+                "0.0245", "0.0245",
+                # Left gripper (2)
+                "0.0245", "0.0245",
+                # Hand closedness (2)
+                "0.1", "0.2",
+                # Hand calibration (4)
+                "0.12", "0.88", "0.15", "0.85",
+                # Hand detected (2)
+                "DETECTED", "DETECTED",
+                # Tracking status (2)
+                "TRACKING", "TRACKING",
+                # Waist columns (4)
+                "0.0", "0.0", "TRACKING", "0.0",
+            ])
+
+            # Frame 1: waist rotated to 0.5 rad
+            writer.writerow([
+                "0.033333",
+                "0.2", "0.0", "-0.3", "0.3", "0.0", "-0.3", "0.4", "0.0", "-0.3",
+                "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "-0.3", "-0.3", "0.0", "-0.3", "-0.4", "0.0", "-0.3",
+                "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245",
+                "0.1", "0.2",
+                "0.12", "0.88", "0.15", "0.85",
+                "DETECTED", "DETECTED",
+                "TRACKING", "TRACKING",
+                "0.5", "0.48", "TRACKING", "0.0",
+            ])
+
+            # Frame 2: waist at -0.3 rad
+            writer.writerow([
+                "0.066666",
+                "0.2", "0.0", "-0.3", "0.3", "0.0", "-0.3", "0.4", "0.0", "-0.3",
+                "0.0", "0.0", "1.385",
+                "-0.2", "0.0", "-0.3", "-0.3", "0.0", "-0.3", "-0.4", "0.0", "-0.3",
+                "0.0", "0.0", "1.385",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0", "0.0", "0.0", "1.385", "0.0",
+                "0.0245", "0.0245", "0.0245", "0.0245",
+                "0.1", "0.2",
+                "0.12", "0.88", "0.15", "0.85",
+                "DETECTED", "DETECTED",
+                "TRACKING", "TRACKING",
+                "-0.3", "-0.32", "TRACKING", "0.0",
+            ])
+
+        # Load and verify
+        frames = load_recording(csv_path)
+        assert len(frames) == 3
+        assert frames[0]["waist_target"] == 0.0
+        assert frames[1]["waist_target"] == 0.48
+        assert frames[2]["waist_target"] == -0.32
+
+        # Verify replay works and drives waist joint without mutating controller.standing_targets
+        final_pos = replay(csv_path, speed=1.0, headless=True, settle_sec=1.0)
+        assert "waist" in final_pos
+        assert WAIST_YAW_JOINT in final_pos["waist"]
+        assert abs(final_pos["waist"][WAIST_YAW_JOINT] - (-0.32)) < 0.05  # Should be close to last target
+
+        # Multi-frame CSV waist fallback & clamping regression:
+        # row 0 = 0.45, row 1 = nan (should hold 0.45, NOT 0.0!), row 2 = inf (hold 0.45),
+        # row 3 = empty (hold 0.45), row 4 = 5.0 (clamped to +WAIST_YAW_LIMIT)
+        fallback_csv = os.path.join(tmpdir, "test_waist_fallback.csv")
+        base_prefix = [
+            "0.2", "0.0", "-0.3", "0.3", "0.0", "-0.3", "0.4", "0.0", "-0.3", "0.0", "0.0", "1.385",
+            "-0.2", "0.0", "-0.3", "-0.3", "0.0", "-0.3", "-0.4", "0.0", "-0.3", "0.0", "0.0", "1.385",
+            "0.0", "0.0", "0.0", "1.385", "0.0",
+            "0.0", "0.0", "0.0", "1.385", "0.0",
+            "0.0245", "0.0245", "0.0245", "0.0245",
+            "0.1", "0.2", "0.12", "0.88", "0.15", "0.85",
+            "DETECTED", "DETECTED", "TRACKING", "TRACKING",
+        ]
+        with open(fallback_csv, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_HEADER)
+            writer.writerow(["0.000"] + base_prefix + ["0.45", "0.45", "TRACKING", "0.0"])
+            writer.writerow(["0.033"] + base_prefix + ["nan", "nan", "LOST", "0.0"])
+            writer.writerow(["0.066"] + base_prefix + ["inf", "inf", "LOST", "0.0"])
+            writer.writerow(["0.100"] + base_prefix + ["", "", "LOST", "0.0"])
+            writer.writerow(["0.133"] + base_prefix + ["5.0", "5.0", "TRACKING", "0.0"])
+
+        fb_frames = load_recording(fallback_csv)
+        assert abs(fb_frames[0]["waist_target"] - 0.45) < 1e-6
+        assert abs(fb_frames[1]["waist_target"] - 0.45) < 1e-6, f"NaN row should hold 0.45, got {fb_frames[1]['waist_target']}"
+        assert abs(fb_frames[2]["waist_target"] - 0.45) < 1e-6, f"Inf row should hold 0.45, got {fb_frames[2]['waist_target']}"
+        assert abs(fb_frames[3]["waist_target"] - 0.45) < 1e-6, f"Empty row should hold 0.45, got {fb_frames[3]['waist_target']}"
+        assert abs(fb_frames[4]["waist_target"] - 1.0) < 1e-6, f"Out-of-range row should clamp to 1.0, got {fb_frames[4]['waist_target']}"
+
+    print("  PASS: Replay loads waist targets, holds last valid across invalid rows, clamps limits, and drives waist joint")
+
+
+def test_waist_joint_limits():
+    """Test 10: Waist yaw targets are clamped to conservative limits (±1.0 rad)."""
+    print("\n=== STAGE 3 - Test 10: WAIST JOINT LIMITS ===")
+    from g1_common import WaistTracker, WAIST_YAW_LIMIT
+
+    tracker = WaistTracker()
+    tracker.neutral_offset = 0.0
+    tracker.deadband = 0.0
+    tracker.ema_alpha = 1.0
+    tracker.max_speed = 100.0
+
+    # Try to exceed positive limit
+    tracker.update(2.0, 0.0, True)  # Way beyond 1.0 rad limit
+    assert tracker.get_relative_target() <= WAIST_YAW_LIMIT + 1e-6, f"Should clamp to {WAIST_YAW_LIMIT}, got {tracker.get_relative_target():.3f}"
+
+    # Try to exceed negative limit
+    tracker.update(-2.0, 0.033, True)
+    assert tracker.get_relative_target() >= -WAIST_YAW_LIMIT - 1e-6, f"Should clamp to -{WAIST_YAW_LIMIT}, got {tracker.get_relative_target():.3f}"
+
+    # Within limits should pass through
+    tracker.update(0.5, 0.066, True)
+    assert tracker.get_relative_target() == 0.5
+
+    tracker.update(-0.8, 0.099, True)
+    assert tracker.get_relative_target() == -0.8
+
+    print(f"  PASS: Waist yaw clamped to conservative limits (±{WAIST_YAW_LIMIT} rad)")
+
+
+def test_waist_tracker_basic():
+    """Test 11: WaistTracker basic functionality (init, update, get_target, reset)."""
+    print("\n=== STAGE 3 - Test 11: WAIST TRACKER BASIC ===")
+    from g1_common import WaistTracker
+
+    tracker = WaistTracker()
+    assert tracker.get_relative_target() == 0.0
+    assert tracker.neutral_offset == 0.0
+    assert tracker.deadband == 0.05  # Default deadband
+    assert tracker.ema_alpha == 0.25  # Default EMA alpha (WAIST_EMA_ALPHA)
+    assert tracker.max_speed == 2.0  # Default max speed
+    assert tracker.limit == 1.0  # Default limit
+    # Note: actual attributes are last_valid_time and prev_time, not last_valid_yaw/last_update_time
+    assert tracker.last_valid_time == 0.0
+    assert tracker.prev_time == 0.0
+
+    # Update with valid yaw
+    tracker.update(0.3, 1.0, True)
+    assert tracker.get_relative_target() == 0.3
+    assert tracker.last_valid_time == 1.0
+    assert tracker.prev_time == 1.0
+
+    # Get target (absolute, includes neutral offset)
+    target = tracker.get_target()
+    assert target == 0.3
+
+    # Reset
+    tracker.reset()
+    assert tracker.get_relative_target() == 0.0
+    assert tracker.last_valid_time == 0.0
+    assert tracker.prev_time == 0.0
+
+    # Update with calibration offset: neutral_offset = 0.1
+    # Calibrated neutral (raw = 0.1) MUST produce 0.0 rad target
+    tracker.neutral_offset = 0.1
+    tracker.update(0.1, 2.0, True)
+    assert abs(tracker.get_target()) < 1e-6, f"At calibrated neutral, get_target() must be 0.0, got {tracker.get_target()}"
+    assert abs(tracker.get_relative_target()) < 1e-6
+
+    # Raw 0.3 with neutral_offset 0.1 and default EMA (0.25) steps toward 0.2 -> 0.05
+    tracker.update(0.3, 2.5, True)
+    assert abs(tracker.get_target() - 0.05) < 1e-6, f"Expected EMA step 0.05, got {tracker.get_target()}"
+    assert abs(tracker.get_relative_target() - 0.05) < 1e-6
+
+    # On initial/direct sample (or ema_alpha=1.0), raw 0.3 with neutral_offset 0.1 yields 0.2
+    tracker.reset()
+    tracker.neutral_offset = 0.1
+    tracker.update(0.3, 2.6, True)
+    assert abs(tracker.get_target() - 0.2) < 1e-6
+    assert abs(tracker.get_relative_target() - 0.2) < 1e-6
+
+    # Limit enforcement even with large neutral_offset: get_target() must never exceed ±limit (±1.0 rad)
+    tracker.reset()
+    tracker.ema_alpha = 1.0
+    tracker.max_speed = 100.0
+    tracker.neutral_offset = 0.8
+    tracker.update(2.2, 3.0, True)
+    assert abs(tracker.get_target() - 1.0) < 1e-6, f"Clamped target must be <= 1.0, got {tracker.get_target()}"
+
+    print("  PASS: WaistTracker init, update, calibrated neutral get_target(), limits, and reset work correctly")
+
+
+def test_waist_calibration_capture():
+    """Test 12: Waist calibration capture (simulates W key press -> 0.0 at calibrated pose)."""
+    print("\n=== STAGE 3 - Test 12: WAIST CALIBRATION CAPTURE ===")
+    from g1_common import WaistTracker
+
+    tracker = WaistTracker()
+    tracker.ema_alpha = 1.0
+    tracker.max_speed = 100.0
+    tracker.deadband = 0.0
+
+    # User faces slightly twisted forward (raw=0.09 rad) and presses 'W'
+    tracker.update(0.1, 1.0, True)
+    tracker.update(0.11, 1.033, True)
+    tracker.update(0.09, 1.066, True)
+
+    # Press W: live code sets neutral_offset = raw_twist (= 0.09)
+    tracker.neutral_offset = 0.09
+
+    # At calibrated neutral pose (raw=0.09), target MUST be 0.0
+    tracker.update(0.09, 1.1, True)
+    assert abs(tracker.get_target()) < 1e-6, f"After calibration at 0.09, get_target() must be 0.0, got {tracker.get_target():.4f}"
+    assert abs(tracker.get_relative_target()) < 1e-6
+
+    # When user rotates +0.5 rad from calibrated neutral (raw = 0.09 + 0.5 = 0.59), target MUST be +0.5
+    tracker.update(0.59, 1.133, True)
+    assert abs(tracker.get_target() - 0.5) < 1e-4, f"Expected 0.5 rad, got {tracker.get_target():.4f}"
+
+    print("  PASS: Waist calibration capture (W key) zeroes neutral pose to 0.0 rad")
+
+
+def test_waist_with_hand_tracking_integration():
+    """Test 13: Waist tracking works alongside hand tracking without interference."""
+    print("\n=== STAGE 3 - Test 13: WAIST WITH HAND TRACKING INTEGRATION ===")
+    from g1_common import WaistTracker, GRIPPER_OPEN_POS
+    from test_pose_mapping import HandTracker, make_hand_landmarks
+    import time
+
+    waist_tracker = WaistTracker()
+    # Disable EMA for predictable test
+    waist_tracker.ema_alpha = 1.0
+    right_hand = HandTracker("Right", 0.15, 0.85)
+    left_hand = HandTracker("Left", 0.15, 0.85)
+
+    now = 1.0  # Use fixed start time for rate limiting to work
+
+    # Simulate frames with both waist yaw and hand landmarks
+    for i in range(10):
+        t = now + i * 0.033
+        # Waist yaw varying
+        waist_tracker.update(0.2 + i * 0.02, t, True)
+        # Hand landmarks
+        right_hand.update(make_hand_landmarks(open_hand=(i < 5)), None, t)
+        left_hand.update(make_hand_landmarks(open_hand=(i < 5)), None, t)
+
+    # Both trackers should be active
+    assert waist_tracker.get_relative_target() > 0.2
+    assert right_hand.tracking_active is True
+    assert left_hand.tracking_active is True
+
+    # Hand tracking should not be affected by waist yaw changes
+    right_targets = right_hand.get_gripper_targets({"right_dex1_finger_joint_1": 0, "right_dex1_finger_joint_2": 0})
+    left_targets = left_hand.get_gripper_targets({"left_dex1_finger_joint_1": 0, "left_dex1_finger_joint_2": 0})
+    assert all(np.isfinite(v) for v in right_targets.values())
+    assert all(np.isfinite(v) for v in left_targets.values())
+
+    # Waist tracker should not be affected by hand tracking
+    # With ema_alpha=1.0, last input (0.38) should be the target
+    assert abs(waist_tracker.get_relative_target() - 0.38) < 0.01
+
+    print("  PASS: Waist tracking and hand tracking operate independently without interference")
+
+
+def test_waist_edge_cases():
+    """Test 14: Waist tracking edge cases (NaN, Inf, rapid direction changes, zero dt)."""
+    print("\n=== STAGE 3 - Test 14: WAIST EDGE CASES ===")
+    from g1_common import WaistTracker
+    import math
+
+    tracker = WaistTracker()
+    tracker.neutral_offset = 0.0
+    tracker.deadband = 0.0
+    tracker.ema_alpha = 1.0  # Disable EMA for predictable edge case testing
+    tracker.max_speed = 10.0
+
+    # NaN/Inf/-Inf inputs with valid=False AND valid=True -> must safely hold last valid
+    tracker.update(0.5, 1.0, True)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        for valid_flag in (False, True):
+            tracker.update(bad_val, 1.033, valid_flag)
+            assert tracker.get_target() == 0.5, f"{bad_val} (valid={valid_flag}) should hold last valid"
+            assert tracker.tracking_active is True
+
+    # Rapid direction change with rate limit
+    tracker.update(0.5, 2.0, True)
+    tracker.update(-0.5, 2.033, True)  # 1.0 rad change in 33ms, limited to ~0.33 rad
+    assert tracker.get_relative_target() > 0.1, "Rate limit should slow rapid direction change"
+
+    # Zero dt (same timestamp) -> rate limit skipped, but EMA still applies
+    tracker.update(0.5, 3.0, True)
+    tracker.update(-0.5, 3.0, True)  # Same timestamp
+    assert tracker.get_relative_target() == -0.5, "Zero dt: rate limit skipped, EMA applies (alpha=1.0 -> direct)"
+
+    # Very small dt -> small step (rate limited)
+    tracker.update(0.5, 4.0, True)
+    tracker.update(-0.5, 4.0001, True)  # 0.1ms -> max step = 10 * 0.0001 = 0.001
+    assert abs(tracker.get_relative_target() - 0.5) < 0.002, "Tiny dt should allow tiny step only"
+
+    print("  PASS: Waist tracker handles NaN/Inf (valid=True & False), rapid changes, zero dt, and tiny dt")
+
+
+def test_live_waist_controller_actuation(controller):
+    """Test 15: G1RobotController.step(..., waist_target=...) actively drives waist_yaw_joint."""
+    print("\n=== STAGE 3 - Test 15: LIVE WAIST CONTROLLER ACTUATION ===")
+    from g1_common import WAIST_YAW_JOINT, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS
+
+    r_neutral = {n: 0.0 for n in RIGHT_ARM_JOINTS}
+    l_neutral = {n: 0.0 for n in LEFT_ARM_JOINTS}
+
+    # 1. With waist_target=+0.45 rad (left turn around +Z), MuJoCo waist_yaw_joint moves to +0.45
+    controller.reset_to_standing_pose(right_arm_pose=r_neutral, left_arm_pose=l_neutral)
+    for _ in range(1000):  # 2.0s
+        controller.step(r_neutral, l_neutral, waist_target=0.45)
+    q_left = float(controller.data.qpos[controller.qpos_indices[WAIST_YAW_JOINT]])
+    assert abs(q_left - 0.45) < 0.03, f"Expected waist_yaw_joint ~+0.45, got {q_left:.4f}"
+    assert controller.standing_targets[WAIST_YAW_JOINT] == 0.0, "step() must not mutate standing_targets"
+
+    # 2. With waist_target=-0.45 rad (right turn), MuJoCo waist_yaw_joint moves to -0.45
+    for _ in range(1000):
+        controller.step(r_neutral, l_neutral, waist_target=-0.45)
+    q_right = float(controller.data.qpos[controller.qpos_indices[WAIST_YAW_JOINT]])
+    assert abs(q_right - (-0.45)) < 0.03, f"Expected waist_yaw_joint ~-0.45, got {q_right:.4f}"
+
+    # 3. With waist_target=None (Part 1 / Stage 1-2 compatibility), waist returns to 0.0 standing hold
+    for _ in range(1000):
+        controller.step(r_neutral, l_neutral)
+    q_home = float(controller.data.qpos[controller.qpos_indices[WAIST_YAW_JOINT]])
+    assert abs(q_home) < 0.03, f"With waist_target=None, waist should hold 0.0, got {q_home:.4f}"
+
+    print(f"  PASS: Live waist PD actuation verified (+0.45->{q_left:+.3f}, -0.45->{q_right:+.3f}, None->{q_home:+.3f})")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -1552,7 +2482,27 @@ def main():
     test_hand_tracker_calibration_capture_simulation()
     test_csv_recording_with_calibration_data()
     test_replay_with_new_csv_format()
-    print("\n=== ALL PART 1, BILATERAL & HAND DETECTION + STAGE 2.2 AUTOMATED VALIDATIONS PASSED ===")
+    # Stage 2 Final Fixes tests
+    test_stable_hand_calibration_session()
+    test_one_to_one_hand_matching()
+    test_adaptive_hand_detection_schedule()
+    # Stage 3: G1 Waist Yaw Tracking tests
+    test_waist_yaw_from_landmarks_validity()
+    test_waist_deadband_behavior()
+    test_waist_ema_smoothing()
+    test_waist_rate_limiting()
+    test_waist_hold_on_loss()
+    test_waist_calibration_save_load()
+    test_arm_compensation_correctness()
+    test_waist_csv_columns()
+    test_waist_replay_support()
+    test_waist_joint_limits()
+    test_waist_tracker_basic()
+    test_waist_calibration_capture()
+    test_waist_with_hand_tracking_integration()
+    test_waist_edge_cases()
+    test_live_waist_controller_actuation(controller)
+    print("\n=== ALL PART 1, BILATERAL & HAND DETECTION + STAGE 2 FINAL + STAGE 3 WAIST AUTOMATED VALIDATIONS PASSED ===")
 
 
 if __name__ == "__main__":
