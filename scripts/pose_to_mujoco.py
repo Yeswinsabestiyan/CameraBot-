@@ -44,6 +44,9 @@ from g1_common import (  # noqa: E402
     RECORDINGS_DIR,
     RIGHT_ARM_JOINTS,
     LEFT_ARM_JOINTS,
+    RIGHT_LEG_JOINTS,
+    LEFT_LEG_JOINTS,
+    ALL_LEG_JOINTS,
     RIGHT_GRIPPER_JOINTS,
     LEFT_GRIPPER_JOINTS,
     RIGHT_ELBOW,
@@ -52,51 +55,65 @@ from g1_common import (  # noqa: E402
     LEFT_ELBOW,
     LEFT_SHOULDER,
     LEFT_WRIST,
+    RIGHT_HIP,
+    RIGHT_KNEE,
+    RIGHT_ANKLE,
+    LEFT_HIP,
+    LEFT_KNEE,
+    LEFT_ANKLE,
     G1RobotController,
     check_bilateral_landmark_visibility,
+    check_bilateral_leg_landmark_visibility,
     compute_calibration_offsets,
     compute_raw_arm_angles,
     compute_raw_left_arm_angles,
+    compute_raw_leg_angles,
     ensure_pose_landmarker_model,
     ensure_hand_landmarker_model,
     get_landmark_3d,
     load_calibration,
     load_hand_calibration,
     load_waist_calibration,
+    load_leg_calibration,
     map_pose_to_joints,
+    map_legs_to_joints,
     save_calibration,
     save_hand_calibration,
     save_waist_calibration,
+    save_leg_calibration,
     calculate_hand_closedness,
     map_closedness_to_gripper,
     DEFAULT_HAND_CALIBRATION,
     DEFAULT_WAIST_CALIBRATION,
+    DEFAULT_LEG_CALIBRATION,
     WAIST_CALIBRATION_FILE,
+    LEG_CALIBRATION_FILE,
     GRIPPER_OPEN_POS,
     GRIPPER_CLOSED_POS,
     WaistTracker,
+    LegTracker,
+    BilateralLegTracker,
     compute_waist_yaw_from_landmarks,
     WAIST_YAW_JOINT,
-    LEFT_HIP,
-    RIGHT_HIP,
 )
 
 CALIBRATION_TIMEOUT_SEC = 5.0
-BASE_SMOOTHING_ALPHA = 0.30
+BASE_SMOOTHING_ALPHA = 0.25  # Slightly lower for smoother arm movement
 RESUME_RAMP_FRAMES = 25
-GRIPPER_SMOOTHING_ALPHA = 0.40  # Faster response for grippers (~0.2s)
+GRIPPER_SMOOTHING_ALPHA = 0.35  # Slightly lower for smoother gripper movement
 HAND_CAL_DURATION_SEC = 1.0
 HAND_CAL_MIN_SAMPLES = 3
 MAX_HAND_WRIST_DIST_PX = 150.0
 LABEL_HAND_WRIST_DIST_PX = 200.0
 HAND_AMBIGUITY_MARGIN_PX = 25.0
-HAND_LABEL_MATCH_BONUS_PX = 15.0
+HAND_LABEL_MATCH_BONUS_PX = 20.0  # Increased to prioritize handedness more strongly
+HAND_TEMPORAL_BONUS_PX = 30.0  # New: stronger temporal continuity bonus
 HAND_FPS_LOW_THRESHOLD = 25.0
 HAND_FPS_HIGH_THRESHOLD = 28.0
 MAX_HAND_CACHE_AGE_SEC = 0.25
 
-# CSV_HEADER includes arm landmarks, raw angles, targets, tracking status,
-# plus hand closedness, gripper targets, hand calibration values, AND waist tracking
+# CSV_HEADER preserves Stage 1-3 column positions at the front for backwards compatibility,
+# and appends Stage 4 leg tracking columns at the end.
 CSV_HEADER = [
     "timestamp",
     # Right arm landmarks
@@ -133,11 +150,30 @@ CSV_HEADER = [
     # Waist tracking
     "waist_yaw_rad", "waist_yaw_target_rad", "waist_tracking_status",
     "waist_neutral_offset_rad",
+    # Stage 4: Right & Left leg landmarks and raw angles
+    "r_hip_x", "r_hip_y", "r_hip_z",
+    "r_knee_x", "r_knee_y", "r_knee_z",
+    "r_ankle_x", "r_ankle_y", "r_ankle_z",
+    "r_raw_hip_pitch_rad", "r_raw_hip_roll_rad", "r_raw_knee_rad",
+    "l_hip_x", "l_hip_y", "l_hip_z",
+    "l_knee_x", "l_knee_y", "l_knee_z",
+    "l_ankle_x", "l_ankle_y", "l_ankle_z",
+    "l_raw_hip_pitch_rad", "l_raw_hip_roll_rad", "l_raw_knee_rad",
+    # Stage 4: Right leg targets
+    "target_right_hip_pitch_rad", "target_right_hip_roll_rad",
+    "target_right_hip_yaw_rad", "target_right_knee_rad",
+    "target_right_ankle_pitch_rad", "target_right_ankle_roll_rad",
+    # Stage 4: Left leg targets
+    "target_left_hip_pitch_rad", "target_left_hip_roll_rad",
+    "target_left_hip_yaw_rad", "target_left_knee_rad",
+    "target_left_ankle_pitch_rad", "target_left_ankle_roll_rad",
+    # Stage 4: Leg tracking status
+    "right_leg_tracking_status", "left_leg_tracking_status",
 ]
 
 
 class SessionRecorder:
-    """Thread-safe CSV session recorder storing landmarks, raw angles, targets, and status for both arms."""
+    """Thread-safe CSV session recorder storing landmarks, raw angles, targets, and status for both arms and legs."""
 
     def __init__(self, recordings_dir=RECORDINGS_DIR):
         self.recordings_dir = os.path.abspath(recordings_dir)
@@ -160,6 +196,9 @@ class SessionRecorder:
         self._last_valid_left_fist_cal = None
         self._last_valid_waist_target = None
         self._last_valid_waist_neutral = None
+        # Track last valid leg targets
+        self._last_valid_right_leg_targets = None
+        self._last_valid_left_leg_targets = None
 
     @property
     def is_recording(self):
@@ -200,7 +239,9 @@ class SessionRecorder:
                   right_open_cal=None, right_fist_cal=None,
                   left_open_cal=None, left_fist_cal=None,
                   waist_yaw_raw=None, waist_yaw_target=None, waist_tracking_active=False,
-                  waist_neutral_offset=None):
+                  waist_neutral_offset=None,
+                  raw_right_leg=None, raw_left_leg=None, targets_right_leg=None, targets_left_leg=None,
+                  tracking_right_leg_valid=False, tracking_left_leg_valid=False):
         with self._lock:
             if self.writer is None:
                 return
@@ -241,6 +282,42 @@ class SessionRecorder:
             else:
                 l_lm_vals = ["nan"] * 12
                 l_status = "TRACKING_LOST"
+
+            # Right leg landmarks
+            if tracking_right_leg_valid and world_landmarks is not None and raw_right_leg is not None:
+                hip = get_landmark_3d(world_landmarks, RIGHT_HIP)
+                knee = get_landmark_3d(world_landmarks, RIGHT_KNEE)
+                ankle = get_landmark_3d(world_landmarks, RIGHT_ANKLE)
+                r_leg_lm_vals = [
+                    f"{hip[0]:.6f}", f"{hip[1]:.6f}", f"{hip[2]:.6f}",
+                    f"{knee[0]:.6f}", f"{knee[1]:.6f}", f"{knee[2]:.6f}",
+                    f"{ankle[0]:.6f}", f"{ankle[1]:.6f}", f"{ankle[2]:.6f}",
+                    f"{raw_right_leg['right_hip_pitch_joint']:.6f}",
+                    f"{raw_right_leg['right_hip_roll_joint']:.6f}",
+                    f"{raw_right_leg['right_knee_joint']:.6f}",
+                ]
+                r_leg_status = "TRACKING"
+            else:
+                r_leg_lm_vals = ["nan"] * 12
+                r_leg_status = "TRACKING_LOST"
+
+            # Left leg landmarks
+            if tracking_left_leg_valid and world_landmarks is not None and raw_left_leg is not None:
+                hip = get_landmark_3d(world_landmarks, LEFT_HIP)
+                knee = get_landmark_3d(world_landmarks, LEFT_KNEE)
+                ankle = get_landmark_3d(world_landmarks, LEFT_ANKLE)
+                l_leg_lm_vals = [
+                    f"{hip[0]:.6f}", f"{hip[1]:.6f}", f"{hip[2]:.6f}",
+                    f"{knee[0]:.6f}", f"{knee[1]:.6f}", f"{knee[2]:.6f}",
+                    f"{ankle[0]:.6f}", f"{ankle[1]:.6f}", f"{ankle[2]:.6f}",
+                    f"{raw_left_leg['left_hip_pitch_joint']:.6f}",
+                    f"{raw_left_leg['left_hip_roll_joint']:.6f}",
+                    f"{raw_left_leg['left_knee_joint']:.6f}",
+                ]
+                l_leg_status = "TRACKING"
+            else:
+                l_leg_lm_vals = ["nan"] * 12
+                l_leg_status = "TRACKING_LOST"
 
             # Right arm targets: use current if tracking, otherwise last valid
             if targets_right is not None:
@@ -398,6 +475,52 @@ class SessionRecorder:
             else:
                 waist_neutral_val = "nan"
 
+            # Right leg targets
+            if targets_right_leg is not None:
+                r_leg_tgt_vals = [
+                    f"{targets_right_leg['right_hip_pitch_joint']:.6f}",
+                    f"{targets_right_leg['right_hip_roll_joint']:.6f}",
+                    f"{targets_right_leg['right_hip_yaw_joint']:.6f}",
+                    f"{targets_right_leg['right_knee_joint']:.6f}",
+                    f"{targets_right_leg['right_ankle_pitch_joint']:.6f}",
+                    f"{targets_right_leg['right_ankle_roll_joint']:.6f}",
+                ]
+                self._last_valid_right_leg_targets = targets_right_leg
+            elif self._last_valid_right_leg_targets is not None:
+                r_leg_tgt_vals = [
+                    f"{self._last_valid_right_leg_targets['right_hip_pitch_joint']:.6f}",
+                    f"{self._last_valid_right_leg_targets['right_hip_roll_joint']:.6f}",
+                    f"{self._last_valid_right_leg_targets['right_hip_yaw_joint']:.6f}",
+                    f"{self._last_valid_right_leg_targets['right_knee_joint']:.6f}",
+                    f"{self._last_valid_right_leg_targets['right_ankle_pitch_joint']:.6f}",
+                    f"{self._last_valid_right_leg_targets['right_ankle_roll_joint']:.6f}",
+                ]
+            else:
+                r_leg_tgt_vals = ["nan"] * 6
+
+            # Left leg targets
+            if targets_left_leg is not None:
+                l_leg_tgt_vals = [
+                    f"{targets_left_leg['left_hip_pitch_joint']:.6f}",
+                    f"{targets_left_leg['left_hip_roll_joint']:.6f}",
+                    f"{targets_left_leg['left_hip_yaw_joint']:.6f}",
+                    f"{targets_left_leg['left_knee_joint']:.6f}",
+                    f"{targets_left_leg['left_ankle_pitch_joint']:.6f}",
+                    f"{targets_left_leg['left_ankle_roll_joint']:.6f}",
+                ]
+                self._last_valid_left_leg_targets = targets_left_leg
+            elif self._last_valid_left_leg_targets is not None:
+                l_leg_tgt_vals = [
+                    f"{self._last_valid_left_leg_targets['left_hip_pitch_joint']:.6f}",
+                    f"{self._last_valid_left_leg_targets['left_hip_roll_joint']:.6f}",
+                    f"{self._last_valid_left_leg_targets['left_hip_yaw_joint']:.6f}",
+                    f"{self._last_valid_left_leg_targets['left_knee_joint']:.6f}",
+                    f"{self._last_valid_left_leg_targets['left_ankle_pitch_joint']:.6f}",
+                    f"{self._last_valid_left_leg_targets['left_ankle_roll_joint']:.6f}",
+                ]
+            else:
+                l_leg_tgt_vals = ["nan"] * 6
+
             row = [
                 f"{ts:.6f}",
                 *r_lm_vals,
@@ -411,6 +534,11 @@ class SessionRecorder:
                 r_hand_det, l_hand_det,
                 r_status, l_status,
                 waist_raw_val, waist_tgt_val, waist_status, waist_neutral_val,
+                *r_leg_lm_vals,
+                *l_leg_lm_vals,
+                *r_leg_tgt_vals,
+                *l_leg_tgt_vals,
+                r_leg_status, l_leg_status,
             ]
             self.writer.writerow(row)
             self.row_count += 1
@@ -429,7 +557,7 @@ class SessionRecorder:
 
 
 class HandTracker:
-    """Independent per-hand closedness tracking with smoothing and hold-on-loss."""
+    """Independent per-hand closedness tracking with smoothing, hold-on-loss, and smooth resume ramp."""
 
     def __init__(self, label, default_open=DEFAULT_HAND_CALIBRATION["right_open"], default_fist=DEFAULT_HAND_CALIBRATION["right_fist"]):
         self.label = label
@@ -442,6 +570,7 @@ class HandTracker:
         self.tracking_active = False
         self.was_tracking_lost = True
         self.frame_counter = 0  # For every-second-frame processing
+        self.resume_counter = 0  # For smooth resume ramp
 
     def update_calibration(self, open_val, fist_val):
         self.open_cal = open_val
@@ -461,23 +590,31 @@ class HandTracker:
 
                 if self.was_tracking_lost:
                     self.was_tracking_lost = False
-                    print(f"\n[HAND] {self.label} hand tracking resumed.")
+                    self.resume_counter = 0
+                    print(f"\n[HAND] {self.label} hand tracking resumed smoothly.")
 
                 self.tracking_active = True
 
-                # EMA smoothing for closedness
+                # Ramp up smoothing alpha during resume for smooth recovery
+                if self.resume_counter < RESUME_RAMP_FRAMES:
+                    self.resume_counter += 1
+                    eff_alpha = GRIPPER_SMOOTHING_ALPHA * (self.resume_counter / RESUME_RAMP_FRAMES)
+                else:
+                    eff_alpha = GRIPPER_SMOOTHING_ALPHA
+
+                # EMA smoothing for closedness with ramped alpha
                 self.smoothed_closedness = (
-                    GRIPPER_SMOOTHING_ALPHA * closedness
-                    + (1.0 - GRIPPER_SMOOTHING_ALPHA) * self.smoothed_closedness
+                    eff_alpha * closedness
+                    + (1.0 - eff_alpha) * self.smoothed_closedness
                 )
 
-                # Map to gripper position
+                # Map to gripper position with same ramped alpha
                 target_pos = map_closedness_to_gripper(
                     self.smoothed_closedness, self.open_cal, self.fist_cal
                 )
                 self.smoothed_gripper_pos = (
-                    GRIPPER_SMOOTHING_ALPHA * target_pos
-                    + (1.0 - GRIPPER_SMOOTHING_ALPHA) * self.smoothed_gripper_pos
+                    eff_alpha * target_pos
+                    + (1.0 - eff_alpha) * self.smoothed_gripper_pos
                 )
                 return True
 
@@ -500,6 +637,7 @@ class HandTracker:
     def reset(self):
         self.smoothed_closedness = 0.0
         self.smoothed_gripper_pos = GRIPPER_OPEN_POS
+        self.resume_counter = 0
 
 
 def robust_closedness_average(samples, min_samples=HAND_CAL_MIN_SAMPLES):
@@ -631,6 +769,7 @@ def _hand_wrist_cost(
     max_dist=MAX_HAND_WRIST_DIST_PX,
     label_max_dist=LABEL_HAND_WRIST_DIST_PX,
     label_bonus_px=HAND_LABEL_MATCH_BONUS_PX,
+    temporal_bonus_px=HAND_TEMPORAL_BONUS_PX,
 ):
     """Return (raw_dist, cost, label_matches) for assigning a hand to one wrist, or None if invalid."""
     if wrist_2d is None or hand_wrist_2d is None:
@@ -646,9 +785,13 @@ def _hand_wrist_cost(
     cost = raw_d
     if label_matches:
         cost = max(0.0, cost - label_bonus_px)
+    # Stronger temporal continuity: subtract bonus if hand stays near previous position
     if prev_pos is not None:
         prev_d = float(np.hypot(hand_wrist_2d[0] - prev_pos[0], hand_wrist_2d[1] - prev_pos[1]))
-        cost += min(prev_d, 100.0)
+        if prev_d < temporal_bonus_px:
+            cost = max(0.0, cost - temporal_bonus_px)
+        else:
+            cost += min(prev_d, 100.0)
     return (raw_d, cost, label_matches)
 
 
@@ -679,10 +822,12 @@ def assign_hands_to_wrists(
         r_costs.append(_hand_wrist_cost(
             hw, label, "right", right_wrist_2d, prev_r,
             max_dist=max_dist, label_max_dist=label_max_dist,
+            temporal_bonus_px=HAND_TEMPORAL_BONUS_PX,
         ))
         l_costs.append(_hand_wrist_cost(
             hw, label, "left", left_wrist_2d, prev_l,
             max_dist=max_dist, label_max_dist=label_max_dist,
+            temporal_bonus_px=HAND_TEMPORAL_BONUS_PX,
         ))
 
     n = len(detected_hands)
@@ -931,6 +1076,17 @@ class BilateralPoseTracker:
         self.left.reset()
 
 
+def _get_landmark_visibilities(landmarks, indices):
+    """Return tuple of per-landmark visibility scores (0.0 if missing/invalid) for diagnostics."""
+    if landmarks is None or len(landmarks) <= max(indices):
+        return tuple(0.0 for _ in indices)
+    vis_list = []
+    for idx in indices:
+        vis = getattr(landmarks[idx], "visibility", None)
+        vis_list.append(float(vis) if (vis is not None and np.isfinite(vis)) else 0.0)
+    return tuple(vis_list)
+
+
 def _draw_arm_overlay(display_frame, image_landmarks, indices, valid, active_color):
     """Draw arm skeleton segments and joints safely in the webcam display frame."""
     h, w = display_frame.shape[:2]
@@ -954,6 +1110,7 @@ def _draw_arm_overlay(display_frame, image_landmarks, indices, valid, active_col
 def main(record_on_start=False):
     controller = G1RobotController()
     tracker = BilateralPoseTracker(controller.joint_ranges)
+    leg_tracker = BilateralLegTracker(controller.joint_ranges)
     controller.reset_to_standing_pose(
         right_arm_pose=tracker.right.smoothed,
         left_arm_pose=tracker.left.smoothed,
@@ -961,6 +1118,7 @@ def main(record_on_start=False):
 
     neutral_offsets = load_calibration()
     waist_calibration = load_waist_calibration()
+    leg_calibration = load_leg_calibration()
     waist_tracker = WaistTracker(neutral_offset=waist_calibration["neutral_waist_yaw"])
     recorder = SessionRecorder()
     if record_on_start:
@@ -972,6 +1130,8 @@ def main(record_on_start=False):
     calibration_deadline = 0.0
     waist_calibration_requested = False
     waist_calibration_deadline = 0.0
+    leg_calibration_requested = False
+    leg_calibration_deadline = 0.0
 
     # Shared status for webcam HUD overlay (bilateral keys)
     hud_state = {
@@ -993,6 +1153,16 @@ def main(record_on_start=False):
         "waist_target_deg": 0.0,
         "waist_tracking_valid": False,
         "waist_calibrating": False,
+        # Leg tracking HUD
+        "r_hip_pitch_deg": 0.0,
+        "r_hip_roll_deg": 0.0,
+        "r_knee_deg": 0.0,
+        "l_hip_pitch_deg": 0.0,
+        "l_hip_roll_deg": 0.0,
+        "l_knee_deg": 0.0,
+        "r_leg_tracking_valid": False,
+        "l_leg_tracking_valid": False,
+        "leg_calibrating": False,
     }
     hud_lock = threading.Lock()
 
@@ -1023,6 +1193,14 @@ def main(record_on_start=False):
         with hud_lock:
             hud_state["waist_calibrating"] = True
         print("\n[WAIST CALIBRATION] Stand naturally facing camera. Waiting for a valid visible pose...")
+
+    def start_leg_calibration():
+        nonlocal leg_calibration_requested, leg_calibration_deadline
+        leg_calibration_requested = True
+        leg_calibration_deadline = time.perf_counter() + CALIBRATION_TIMEOUT_SEC
+        with hud_lock:
+            hud_state["leg_calibrating"] = True
+        print("\n[LEG CALIBRATION] Stand naturally with feet shoulder-width apart. Waiting for a valid visible pose...")
 
     def vision_thread():
         nonlocal running
@@ -1074,6 +1252,9 @@ def main(record_on_start=False):
             frame_idx = 0
             hand_scheduler = AdaptiveHandDetector()
             prev_hand_assignments = {"right": None, "left": None}
+            # Assignment history for temporal consistency (prevent rapid flipping)
+            assignment_history = {"right": [], "left": []}
+            MAX_ASSIGNMENT_HISTORY = 5
 
             while running:
                 ret, frame = cap.read()
@@ -1106,8 +1287,16 @@ def main(record_on_start=False):
                     valid_right, valid_left = check_bilateral_landmark_visibility(
                         image_landmarks, world_landmarks
                     )
+                    # Check visibility for both legs independently
+                    valid_right_leg, valid_left_leg = check_bilateral_leg_landmark_visibility(
+                        image_landmarks, world_landmarks
+                    )
                 else:
                     valid_right, valid_left = False, False
+                    valid_right_leg, valid_left_leg = False, False
+
+                r_leg_vis = _get_landmark_visibilities(image_landmarks, (RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE))
+                l_leg_vis = _get_landmark_visibilities(image_landmarks, (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE))
 
                 # Adaptive hand detection (every frame >=25 FPS, every 2nd frame <25 FPS)
                 now_hand = time.perf_counter()
@@ -1151,11 +1340,24 @@ def main(record_on_start=False):
                             hand_label = handedness[0].category_name if handedness else "Unknown"
                             detected_hands.append((hand_landmarks, hand_label, hand_wrist_2d))
 
+                        # Compute stable previous position from history (median of recent positions)
+                        def _stable_prev_pos(history):
+                            if not history:
+                                return None
+                            xs = [p[0] for p in history]
+                            ys = [p[1] for p in history]
+                            return (float(np.median(xs)), float(np.median(ys)))
+
+                        stable_prev = {
+                            "right": _stable_prev_pos(assignment_history["right"]),
+                            "left": _stable_prev_pos(assignment_history["left"]),
+                        }
+
                         right_hand_landmarks, left_hand_landmarks = assign_hands_to_wrists(
                             detected_hands,
                             right_wrist_2d,
                             left_wrist_2d,
-                            prev_assignments=prev_hand_assignments,
+                            prev_assignments=stable_prev,
                         )
 
                         def _hand_px(hand_lms):
@@ -1164,6 +1366,15 @@ def main(record_on_start=False):
                             hw = hand_lms[HAND_WRIST]
                             return (int(hw.x * w), int(hw.y * h))
 
+                        # Update assignment history
+                        for side, hand_lms in (("right", right_hand_landmarks), ("left", left_hand_landmarks)):
+                            px = _hand_px(hand_lms)
+                            if px is not None:
+                                assignment_history[side].append(px)
+                                if len(assignment_history[side]) > MAX_ASSIGNMENT_HISTORY:
+                                    assignment_history[side].pop(0)
+
+                        # Also update simple prev_hand_assignments for backward compatibility
                         prev_hand_assignments = {
                             "right": _hand_px(right_hand_landmarks),
                             "left": _hand_px(left_hand_landmarks),
@@ -1209,6 +1420,20 @@ def main(record_on_start=False):
                         valid_left,
                         (255, 255, 0),
                     )
+                    _draw_arm_overlay(
+                        display_frame,
+                        image_landmarks,
+                        (RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
+                        valid_right_leg,
+                        (0, 255, 0),
+                    )
+                    _draw_arm_overlay(
+                        display_frame,
+                        image_landmarks,
+                        (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE),
+                        valid_left_leg,
+                        (255, 255, 0),
+                    )
 
                 # Draw hand landmarks and HUD
                 if right_hand_landmarks is not None:
@@ -1243,9 +1468,9 @@ def main(record_on_start=False):
                     waist_valid = waist_yaw_raw is not None
 
                 # Deliver latest frame status to control loop (drop stale item if full)
-                # Payload now includes hand landmarks, detection status, hand cadence flag, and waist yaw
+                # Payload now includes hand landmarks, detection status, hand cadence flag, waist yaw, and leg visibility
                 payload = (
-                    world_landmarks if (valid_right or valid_left) else None,
+                    world_landmarks if (valid_right or valid_left or valid_right_leg or valid_left_leg) else None,
                     valid_right,
                     valid_left,
                     right_hand_landmarks,
@@ -1255,6 +1480,8 @@ def main(record_on_start=False):
                     run_hand_det,
                     waist_yaw_raw,
                     waist_valid,
+                    valid_right_leg,
+                    valid_left_leg,
                 )
                 if pose_queue.full():
                     try:
@@ -1303,13 +1530,42 @@ def main(record_on_start=False):
                     waist_target_deg = hud_state.get("waist_target_deg", 0.0)
                     waist_tracking_valid = hud_state.get("waist_tracking_valid", False)
                     is_waist_cal = hud_state.get("waist_calibrating", False)
-                    # Waist calibration HUD with timeout (already holding hud_lock)
+                    # Leg tracking HUD + live diagnostics
+                    hud_state["r_leg_vis"] = r_leg_vis
+                    hud_state["l_leg_vis"] = l_leg_vis
+                    r_hip_pitch_deg = hud_state.get("r_hip_pitch_deg", 0.0)
+                    r_hip_roll_deg = hud_state.get("r_hip_roll_deg", 0.0)
+                    r_knee_deg = hud_state.get("r_knee_deg", 0.0)
+                    r_raw_hp = hud_state.get("r_raw_hip_pitch_deg", 0.0)
+                    r_raw_hr = hud_state.get("r_raw_hip_roll_deg", 0.0)
+                    r_raw_kn = hud_state.get("r_raw_knee_deg", 0.0)
+                    r_act_hp = hud_state.get("r_act_hip_pitch_deg", 0.0)
+                    r_act_kn = hud_state.get("r_act_knee_deg", 0.0)
+                    r_ctrl_hp = hud_state.get("r_ctrl_hip_pitch", 0.0)
+                    l_hip_pitch_deg = hud_state.get("l_hip_pitch_deg", 0.0)
+                    l_hip_roll_deg = hud_state.get("l_hip_roll_deg", 0.0)
+                    l_knee_deg = hud_state.get("l_knee_deg", 0.0)
+                    l_raw_hp = hud_state.get("l_raw_hip_pitch_deg", 0.0)
+                    l_raw_hr = hud_state.get("l_raw_hip_roll_deg", 0.0)
+                    l_raw_kn = hud_state.get("l_raw_knee_deg", 0.0)
+                    l_act_hp = hud_state.get("l_act_hip_pitch_deg", 0.0)
+                    l_act_kn = hud_state.get("l_act_knee_deg", 0.0)
+                    l_ctrl_hp = hud_state.get("l_ctrl_hip_pitch", 0.0)
+                    r_leg_tracking_valid = hud_state.get("r_leg_tracking_valid", False)
+                    l_leg_tracking_valid = hud_state.get("l_leg_tracking_valid", False)
+                    is_leg_cal = hud_state.get("leg_calibrating", False)
+                    # Waist & leg calibration HUD timeouts (already holding hud_lock)
                     now_viz = time.perf_counter()
                     waist_cal_hud = hud_state.get("waist_cal_hud", "")
                     waist_cal_until = hud_state.get("waist_cal_until", 0.0)
                     if waist_cal_hud and now_viz > waist_cal_until:
                         waist_cal_hud = ""
                         hud_state["waist_cal_hud"] = ""
+                    leg_cal_hud = hud_state.get("leg_cal_hud", "")
+                    leg_cal_until = hud_state.get("leg_cal_until", 0.0)
+                    if leg_cal_hud and now_viz > leg_cal_until:
+                        leg_cal_hud = ""
+                        hud_state["leg_cal_hud"] = ""
 
                 # Right arm HUD
                 if r_tracking:
@@ -1414,11 +1670,44 @@ def main(record_on_start=False):
                     1,
                 )
 
+                # Leg tracking HUD + live diagnostics (non-overlapping layout)
+                leg_hud_y = waist_hud_y + 22
+                r_leg_color = (0, 255, 0) if r_leg_tracking_valid else (0, 0, 255)
+                l_leg_color = (255, 255, 0) if l_leg_tracking_valid else (0, 0, 255)
+                cv2.putText(
+                    display_frame,
+                    (
+                        f"R LEG ({'TRK' if r_leg_tracking_valid else 'LOST'} vis={r_leg_vis[0]:.2f}/{r_leg_vis[1]:.2f}/{r_leg_vis[2]:.2f}): "
+                        f"raw=({r_raw_hp:+.0f},{r_raw_hr:+.0f},{r_raw_kn:+.0f}) tgt=({r_hip_pitch_deg:+.0f},{r_hip_roll_deg:+.0f},{r_knee_deg:+.0f}) "
+                        f"act=({r_act_hp:+.0f},{r_act_kn:+.0f}) tau_hp={r_ctrl_hp:+.1f}"
+                    ),
+                    (10, leg_hud_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    r_leg_color,
+                    1,
+                )
+                leg_hud_y += 18
+                cv2.putText(
+                    display_frame,
+                    (
+                        f"L LEG ({'TRK' if l_leg_tracking_valid else 'LOST'} vis={l_leg_vis[0]:.2f}/{l_leg_vis[1]:.2f}/{l_leg_vis[2]:.2f}): "
+                        f"raw=({l_raw_hp:+.0f},{l_raw_hr:+.0f},{l_raw_kn:+.0f}) tgt=({l_hip_pitch_deg:+.0f},{l_hip_roll_deg:+.0f},{l_knee_deg:+.0f}) "
+                        f"act=({l_act_hp:+.0f},{l_act_kn:+.0f}) tau_hp={l_ctrl_hp:+.1f}"
+                    ),
+                    (10, leg_hud_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    l_leg_color,
+                    1,
+                )
+
+                cal_hud_y = leg_hud_y + 25
                 if is_cal:
                     cv2.putText(
                         display_frame,
                         "CALIBRATING: Hold BOTH arms naturally at sides...",
-                        (10, waist_hud_y + 25),
+                        (10, cal_hud_y),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.6,
                         (0, 255, 255),
@@ -1430,7 +1719,7 @@ def main(record_on_start=False):
                     cv2.putText(
                         display_frame,
                         hand_cal_hud,
-                        (10, waist_hud_y + 50),
+                        (10, cal_hud_y + 25),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.55,
                         hud_color,
@@ -1445,7 +1734,21 @@ def main(record_on_start=False):
                     cv2.putText(
                         display_frame,
                         waist_cal_display,
-                        (10, waist_hud_y + 75),
+                        (10, cal_hud_y + 50),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 255, 255),
+                        2,
+                    )
+
+                leg_cal_display = leg_cal_hud
+                if is_leg_cal and not leg_cal_display:
+                    leg_cal_display = "LEG CALIBRATING: Stand naturally facing camera..."
+                if leg_cal_display:
+                    cv2.putText(
+                        display_frame,
+                        leg_cal_display,
+                        (10, cal_hud_y + 75),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.55,
                         (0, 255, 255),
@@ -1489,6 +1792,8 @@ def main(record_on_start=False):
                     request_hand_calibration("fist")
                 elif key in (ord("w"), ord("W")):
                     start_waist_calibration()
+                elif key in (ord("l"), ord("L")):
+                    start_leg_calibration()
         except Exception as exc:
             print(f"\nError in webcam/MediaPipe vision pipeline: {exc}")
             running = False
@@ -1516,6 +1821,8 @@ def main(record_on_start=False):
             request_hand_calibration("fist")
         elif key in (87, 119):  # W / w
             start_waist_calibration()
+        elif key in (76, 108):  # L / l
+            start_leg_calibration()
 
     print("\n=== POSE-TO-MUJOCO CONTROL STARTED (PART 2 - BILATERAL) ===")
     print("Controls:")
@@ -1525,6 +1832,7 @@ def main(record_on_start=False):
     print("  - Press 'O' in webcam window to capture OPEN hand calibration for detected hand(s)")
     print("  - Press 'F' in webcam window to capture FIST hand calibration for detected hand(s)")
     print("  - Press 'W' (in MuJoCo viewer or webcam window) to calibrate waist neutral yaw")
+    print("  - Press 'L' (in MuJoCo viewer or webcam window) to calibrate leg neutral pose")
     print("  - Press 'q' in webcam window or ESC in MuJoCo viewer to exit\n")
 
     vision_t = threading.Thread(target=vision_thread, daemon=True)
@@ -1570,7 +1878,8 @@ def main(record_on_start=False):
                  right_hand_landmarks, left_hand_landmarks,
                  right_hand_detected, left_hand_detected,
                  ran_hand_det,
-                 waist_yaw_raw, waist_valid) = latest_payload
+                 waist_yaw_raw, waist_valid,
+                 valid_right_leg, valid_left_leg) = latest_payload
 
                 if world_landmarks is not None:
                     last_world_landmarks = world_landmarks
@@ -1599,6 +1908,16 @@ def main(record_on_start=False):
                         waist_yaw=waist_yaw_target,
                     )
 
+                # Process leg tracking (legs attach to pelvis below waist_yaw_joint, so do not rotate by torso waist_yaw)
+                leg_tracker.process_frame(
+                    world_landmarks,
+                    valid_right_leg,
+                    valid_left_leg,
+                    now,
+                    neutral_offsets=leg_calibration,
+                    waist_yaw=0.0,
+                )
+
                 # Handle waist calibration capture when visible
                 if waist_calibration_requested and waist_valid:
                     # Use current raw waist yaw as neutral offset; next update() yields relative ~0.0 rad
@@ -1620,6 +1939,25 @@ def main(record_on_start=False):
                     waist_calibration_requested = False
                     with hud_lock:
                         hud_state["waist_calibrating"] = False
+
+                # Handle leg calibration capture when visible
+                if leg_calibration_requested and (valid_right_leg or valid_left_leg):
+                    # For leg calibration, we capture the neutral offsets for hip pitch and hip roll
+                    # The neutral pose is standing straight with feet shoulder-width apart
+                    leg_calibration = compute_leg_calibration_offsets(world_landmarks, waist_yaw=0.0)
+                    if save_leg_calibration(leg_calibration):
+                        print(f"[LEG CALIBRATION] Success! Neutral leg pose calibrated.")
+                        with hud_lock:
+                            hud_state["leg_cal_hud"] = "LEG CAL SAVED: neutral pose captured"
+                            hud_state["leg_cal_until"] = now + 2.5
+                    else:
+                        print("[LEG CALIBRATION] Failed to write calibration file.")
+                        with hud_lock:
+                            hud_state["leg_cal_hud"] = "LEG CAL FAILED: write error"
+                            hud_state["leg_cal_until"] = now + 2.5
+                    leg_calibration_requested = False
+                    with hud_lock:
+                        hud_state["leg_calibrating"] = False
 
                 # Update hand trackers (only process EMA on fresh detection frames)
                 if right_hand_detected and right_hand_landmarks is not None and valid_right:
@@ -1685,6 +2023,29 @@ def main(record_on_start=False):
                     hud_state["waist_yaw_deg"] = np.degrees(waist_yaw_raw) if waist_valid else 0.0
                     hud_state["waist_target_deg"] = np.degrees(waist_yaw_target)
                     hud_state["waist_tracking_valid"] = waist_tracker.tracking_active
+                    # Leg HUD + diagnostics
+                    right_leg_targets = leg_tracker.right.get_targets()
+                    left_leg_targets = leg_tracker.left.get_targets()
+                    hud_state["r_hip_pitch_deg"] = np.degrees(right_leg_targets["right_hip_pitch_joint"])
+                    hud_state["r_hip_roll_deg"] = np.degrees(right_leg_targets["right_hip_roll_joint"])
+                    hud_state["r_knee_deg"] = np.degrees(right_leg_targets["right_knee_joint"])
+                    hud_state["l_hip_pitch_deg"] = np.degrees(left_leg_targets["left_hip_pitch_joint"])
+                    hud_state["l_hip_roll_deg"] = np.degrees(left_leg_targets["left_hip_roll_joint"])
+                    hud_state["l_knee_deg"] = np.degrees(left_leg_targets["left_knee_joint"])
+                    hud_state["r_raw_hip_pitch_deg"] = np.degrees(leg_tracker.right.last_raw["right_hip_pitch_joint"])
+                    hud_state["r_raw_hip_roll_deg"] = np.degrees(leg_tracker.right.last_raw["right_hip_roll_joint"])
+                    hud_state["r_raw_knee_deg"] = np.degrees(leg_tracker.right.last_raw["right_knee_joint"])
+                    hud_state["l_raw_hip_pitch_deg"] = np.degrees(leg_tracker.left.last_raw["left_hip_pitch_joint"])
+                    hud_state["l_raw_hip_roll_deg"] = np.degrees(leg_tracker.left.last_raw["left_hip_roll_joint"])
+                    hud_state["l_raw_knee_deg"] = np.degrees(leg_tracker.left.last_raw["left_knee_joint"])
+                    hud_state["r_act_hip_pitch_deg"] = np.degrees(float(controller.data.qpos[controller.qpos_indices["right_hip_pitch_joint"]]))
+                    hud_state["r_act_knee_deg"] = np.degrees(float(controller.data.qpos[controller.qpos_indices["right_knee_joint"]]))
+                    hud_state["l_act_hip_pitch_deg"] = np.degrees(float(controller.data.qpos[controller.qpos_indices["left_hip_pitch_joint"]]))
+                    hud_state["l_act_knee_deg"] = np.degrees(float(controller.data.qpos[controller.qpos_indices["left_knee_joint"]]))
+                    hud_state["r_ctrl_hip_pitch"] = float(controller.data.ctrl[controller.actuator_ids["right_hip_pitch_joint"]])
+                    hud_state["l_ctrl_hip_pitch"] = float(controller.data.ctrl[controller.actuator_ids["left_hip_pitch_joint"]])
+                    hud_state["r_leg_tracking_valid"] = leg_tracker.right.tracking_active
+                    hud_state["l_leg_tracking_valid"] = leg_tracker.left.tracking_active
 
             # Multi-frame (~1.0s) O/F hand calibration state machine & persistence
             with hud_lock:
@@ -1735,20 +2096,49 @@ def main(record_on_start=False):
                     f"{CALIBRATION_TIMEOUT_SEC:.1f}s. Keeping previous calibration."
                 )
 
+            # Handle leg calibration timeout even if no frames arrive
+            if leg_calibration_requested and now > leg_calibration_deadline:
+                leg_calibration_requested = False
+                with hud_lock:
+                    hud_state["leg_calibrating"] = False
+                    hud_state["leg_cal_hud"] = "LEG CAL TIMEOUT: legs not visible"
+                    hud_state["leg_cal_until"] = now + 2.5
+                print(
+                    f"\n[LEG CALIBRATION] Failed: legs not clearly visible within "
+                    f"{CALIBRATION_TIMEOUT_SEC:.1f}s. Keeping previous calibration."
+                )
+
+            # Check leg tracking timeouts
+            r_leg_timed_out, l_leg_timed_out = leg_tracker.check_timeouts(now, timeout_sec=0.5)
+            if r_leg_timed_out or l_leg_timed_out:
+                with hud_lock:
+                    if r_leg_timed_out:
+                        hud_state["r_leg_tracking_valid"] = False
+                    if l_leg_timed_out:
+                        hud_state["l_leg_tracking_valid"] = False
+
             # Get gripper targets from hand trackers
             right_gripper_targets = right_hand_tracker.get_gripper_targets(RIGHT_GRIPPER_JOINTS)
             left_gripper_targets = left_hand_tracker.get_gripper_targets(LEFT_GRIPPER_JOINTS)
+
+            # Get leg targets
+            right_leg_targets = leg_tracker.right.get_targets()
+            left_leg_targets = leg_tracker.left.get_targets()
 
             # Merge gripper targets into arm targets
             right_arm_targets = {**tracker.right.smoothed, **right_gripper_targets}
             left_arm_targets = {**tracker.left.smoothed, **left_gripper_targets}
 
-            # Step physics (controls both arms + grippers + waist + stabilizes legs)
-            controller.step(right_arm_targets, left_arm_targets, waist_target=waist_yaw_target)
+            # Step physics (controls arms + grippers + waist + legs)
+            controller.step(right_arm_targets, left_arm_targets, waist_target=waist_yaw_target,
+                          right_leg_targets=right_leg_targets, left_leg_targets=left_leg_targets)
             viewer.sync()
 
             # Log CSV at ~30 Hz when recording is enabled
             if recorder.is_recording and (now - last_record_time >= 1.0 / 30.0):
+                # Get raw leg angles for CSV
+                raw_right_leg = leg_tracker.right.last_raw if hasattr(leg_tracker.right, 'last_raw') else None
+                raw_left_leg = leg_tracker.left.last_raw if hasattr(leg_tracker.left, 'last_raw') else None
                 recorder.log_frame(
                     last_world_landmarks,
                     tracker.right.last_raw,
@@ -1771,28 +2161,46 @@ def main(record_on_start=False):
                     waist_yaw_target=waist_yaw_target,
                     waist_tracking_active=waist_tracker.tracking_active,
                     waist_neutral_offset=waist_tracker.neutral_offset,
+                    raw_right_leg=raw_right_leg,
+                    raw_left_leg=raw_left_leg,
+                    targets_right_leg=right_leg_targets,
+                    targets_left_leg=left_leg_targets,
+                    tracking_right_leg_valid=leg_tracker.right.tracking_active,
+                    tracking_left_leg_valid=leg_tracker.left.tracking_active,
                 )
                 last_record_time = now
 
-            if now - last_print > 0.1:
+            if now - last_print > 0.2:
                 r_tag = "TRACKING" if tracker.right.tracking_active else "LOST"
                 l_tag = "TRACKING" if tracker.left.tracking_active else "LOST"
                 r_hand_tag = "DETECTED" if right_hand_tracker.tracking_active else "LOST"
                 l_hand_tag = "DETECTED" if left_hand_tracker.tracking_active else "LOST"
                 waist_tag = "TRACKING" if waist_tracker.tracking_active else "LOST"
-                # Calculate gripper percentage (0% = open, 100% = closed)
-                r_grip_pct = (right_hand_tracker.smoothed_gripper_pos - GRIPPER_OPEN_POS) / (GRIPPER_CLOSED_POS - GRIPPER_OPEN_POS) * 100
-                l_grip_pct = (left_hand_tracker.smoothed_gripper_pos - GRIPPER_OPEN_POS) / (GRIPPER_CLOSED_POS - GRIPPER_OPEN_POS) * 100
-                r_grip_pct = np.clip(r_grip_pct, 0, 100)
-                l_grip_pct = np.clip(l_grip_pct, 0, 100)
                 waist_yaw_deg = np.degrees(waist_yaw_target)
+                r_leg_tag = "TRACKING" if leg_tracker.right.tracking_active else "LOST"
+                l_leg_tag = "TRACKING" if leg_tracker.left.tracking_active else "LOST"
+                r_act_hp = float(controller.data.qpos[controller.qpos_indices["right_hip_pitch_joint"]])
+                r_act_hr = float(controller.data.qpos[controller.qpos_indices["right_hip_roll_joint"]])
+                r_act_kn = float(controller.data.qpos[controller.qpos_indices["right_knee_joint"]])
+                r_ctrl_hp = float(controller.data.ctrl[controller.actuator_ids["right_hip_pitch_joint"]])
+                r_ctrl_kn = float(controller.data.ctrl[controller.actuator_ids["right_knee_joint"]])
+                l_act_hp = float(controller.data.qpos[controller.qpos_indices["left_hip_pitch_joint"]])
+                l_act_hr = float(controller.data.qpos[controller.qpos_indices["left_hip_roll_joint"]])
+                l_act_kn = float(controller.data.qpos[controller.qpos_indices["left_knee_joint"]])
+                l_ctrl_hp = float(controller.data.ctrl[controller.actuator_ids["left_hip_pitch_joint"]])
+                l_ctrl_kn = float(controller.data.ctrl[controller.actuator_ids["left_knee_joint"]])
+                with hud_lock:
+                    rv = hud_state.get("r_leg_vis", (0.0, 0.0, 0.0))
+                    lv = hud_state.get("l_leg_vis", (0.0, 0.0, 0.0))
                 print(
-                    f"\r[R:{r_tag:8s} L:{l_tag:8s} W:{waist_tag:8s}] "
-                    f"R: pitch={tracker.right.smoothed['right_shoulder_pitch_joint']:+.3f} roll={tracker.right.smoothed['right_shoulder_roll_joint']:+.3f} elbow={tracker.right.smoothed['right_elbow_joint']:+.3f} "
-                    f"hand={r_hand_tag} closed={right_hand_tracker.smoothed_closedness:.2f}({right_hand_tracker.open_cal:.2f}/{right_hand_tracker.fist_cal:.2f}) grip={r_grip_pct:.0f}% "
-                    f"L: pitch={tracker.left.smoothed['left_shoulder_pitch_joint']:+.3f} roll={tracker.left.smoothed['left_shoulder_roll_joint']:+.3f} elbow={tracker.left.smoothed['left_elbow_joint']:+.3f} "
-                    f"hand={l_hand_tag} closed={left_hand_tracker.smoothed_closedness:.2f}({left_hand_tracker.open_cal:.2f}/{left_hand_tracker.fist_cal:.2f}) grip={l_grip_pct:.0f}% "
-                    f"WAIST: target={waist_yaw_deg:+.1f} deg",
+                    f"\r[R:{r_tag:8s} L:{l_tag:8s} RL:{r_leg_tag:8s}({rv[0]:.2f}/{rv[1]:.2f}/{rv[2]:.2f}) "
+                    f"LL:{l_leg_tag:8s}({lv[0]:.2f}/{lv[1]:.2f}/{lv[2]:.2f}) H:{r_hand_tag}/{l_hand_tag} W:{waist_tag}:{waist_yaw_deg:+.1f}d] "
+                    f"RL raw=({leg_tracker.right.last_raw['right_hip_pitch_joint']:+.2f},{leg_tracker.right.last_raw['right_hip_roll_joint']:+.2f},{leg_tracker.right.last_raw['right_knee_joint']:+.2f}) "
+                    f"tgt=({right_leg_targets['right_hip_pitch_joint']:+.2f},{right_leg_targets['right_hip_roll_joint']:+.2f},{right_leg_targets['right_knee_joint']:+.2f}) "
+                    f"q=({r_act_hp:+.2f},{r_act_hr:+.2f},{r_act_kn:+.2f}) ctrl=({r_ctrl_hp:+.1f},{r_ctrl_kn:+.1f}) | "
+                    f"LL raw=({leg_tracker.left.last_raw['left_hip_pitch_joint']:+.2f},{leg_tracker.left.last_raw['left_hip_roll_joint']:+.2f},{leg_tracker.left.last_raw['left_knee_joint']:+.2f}) "
+                    f"tgt=({left_leg_targets['left_hip_pitch_joint']:+.2f},{left_leg_targets['left_hip_roll_joint']:+.2f},{left_leg_targets['left_knee_joint']:+.2f}) "
+                    f"q=({l_act_hp:+.2f},{l_act_hr:+.2f},{l_act_kn:+.2f}) ctrl=({l_ctrl_hp:+.1f},{l_ctrl_kn:+.1f})",
                     end="",
                     flush=True,
                 )

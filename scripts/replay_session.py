@@ -21,10 +21,13 @@ from g1_common import (  # noqa: E402
     LEFT_ARM_JOINTS,
     LEFT_CONTROL_JOINTS,
     LEFT_GRIPPER_JOINTS,
+    LEFT_LEG_JOINTS,
     RECORDINGS_DIR,
     RIGHT_ARM_JOINTS,
     RIGHT_CONTROL_JOINTS,
     RIGHT_GRIPPER_JOINTS,
+    RIGHT_LEG_JOINTS,
+    ALL_LEG_JOINTS,
     G1RobotController,
     WAIST_YAW_JOINT,
     WAIST_YAW_LIMIT,
@@ -97,11 +100,15 @@ def load_recording(csv_path):
 
         # Track last valid targets per arm/gripper/waist for holding during tracking loss
         has_waist = "waist_yaw_target_rad" in fieldnames
+        has_right_leg = "target_right_hip_pitch_rad" in fieldnames
+        has_left_leg = "target_left_hip_pitch_rad" in fieldnames
         last_valid_right = None
         last_valid_left = None
         last_valid_right_gripper = None
         last_valid_left_gripper = None
         last_valid_waist = 0.0
+        last_valid_right_leg = None
+        last_valid_left_leg = None
 
         for row in reader:
             # Parse right arm targets with NaN/Inf safety
@@ -185,6 +192,39 @@ def load_recording(csv_path):
                     waist_target = float(np.clip(parsed_waist, -WAIST_YAW_LIMIT, WAIST_YAW_LIMIT))
                     last_valid_waist = waist_target
 
+            # Parse optional leg targets (Stage 4 format), holding last valid
+            right_leg_targets = {name: 0.0 for name in RIGHT_LEG_JOINTS}
+            left_leg_targets = {name: 0.0 for name in LEFT_LEG_JOINTS}
+            if has_right_leg:
+                right_leg_targets = {
+                    "right_hip_pitch_joint": _safe_float(row.get("target_right_hip_pitch_rad")),
+                    "right_hip_roll_joint": _safe_float(row.get("target_right_hip_roll_rad")),
+                    "right_hip_yaw_joint": _safe_float(row.get("target_right_hip_yaw_rad")),
+                    "right_knee_joint": _safe_float(row.get("target_right_knee_rad")),
+                    "right_ankle_pitch_joint": _safe_float(row.get("target_right_ankle_pitch_rad")),
+                    "right_ankle_roll_joint": _safe_float(row.get("target_right_ankle_roll_rad")),
+                }
+                if any(v is None or not np.isfinite(v) for v in right_leg_targets.values()):
+                    right_leg_targets = dict(last_valid_right_leg) if last_valid_right_leg is not None else \
+                        {name: 0.0 for name in RIGHT_LEG_JOINTS}
+                else:
+                    last_valid_right_leg = dict(right_leg_targets)
+
+            if has_left_leg:
+                left_leg_targets = {
+                    "left_hip_pitch_joint": _safe_float(row.get("target_left_hip_pitch_rad")),
+                    "left_hip_roll_joint": _safe_float(row.get("target_left_hip_roll_rad")),
+                    "left_hip_yaw_joint": _safe_float(row.get("target_left_hip_yaw_rad")),
+                    "left_knee_joint": _safe_float(row.get("target_left_knee_rad")),
+                    "left_ankle_pitch_joint": _safe_float(row.get("target_left_ankle_pitch_rad")),
+                    "left_ankle_roll_joint": _safe_float(row.get("target_left_ankle_roll_rad")),
+                }
+                if any(v is None or not np.isfinite(v) for v in left_leg_targets.values()):
+                    left_leg_targets = dict(last_valid_left_leg) if last_valid_left_leg is not None else \
+                        {name: 0.0 for name in LEFT_LEG_JOINTS}
+                else:
+                    last_valid_left_leg = dict(left_leg_targets)
+
             # Tracking status: bilateral format has separate statuses
             tracking_right = row.get("right_tracking_status", row.get("tracking_status", "unknown"))
             tracking_left = row.get("left_tracking_status", "unknown")
@@ -194,6 +234,8 @@ def load_recording(csv_path):
                 "timestamp": float(row["timestamp"]),
                 "right_targets": right_targets,
                 "left_targets": left_targets,
+                "right_leg_targets": right_leg_targets,
+                "left_leg_targets": left_leg_targets,
                 "waist_target": waist_target,
                 "tracking_right": tracking_right,
                 "tracking_left": tracking_left,
@@ -259,8 +301,11 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             # Final defensive validation before sending to controller
             right_tgt = _validate_targets(frames[idx]["right_targets"], RIGHT_CONTROL_JOINTS, "right")
             left_tgt = _validate_targets(frames[idx]["left_targets"], LEFT_CONTROL_JOINTS, "left")
+            right_leg_tgt = _validate_targets(frames[idx].get("right_leg_targets", {}), RIGHT_LEG_JOINTS, "right_leg")
+            left_leg_tgt = _validate_targets(frames[idx].get("left_leg_targets", {}), LEFT_LEG_JOINTS, "left_leg")
             waist_target = _clamp_waist_target(frames[idx].get("waist_target", 0.0))
-            controller.step(right_tgt, left_tgt, waist_target=waist_target)
+            controller.step(right_tgt, left_tgt, waist_target=waist_target,
+                          right_leg_targets=right_leg_tgt, left_leg_targets=left_leg_tgt)
         final_right = {
             name: float(controller.data.qpos[controller.qpos_indices[name]])
             for name in RIGHT_ARM_JOINTS
@@ -280,15 +325,27 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
         final_waist = {
             WAIST_YAW_JOINT: float(controller.data.qpos[controller.qpos_indices[WAIST_YAW_JOINT]])
         }
+        final_right_leg = {
+            name: float(controller.data.qpos[controller.qpos_indices[name]])
+            for name in RIGHT_LEG_JOINTS
+        }
+        final_left_leg = {
+            name: float(controller.data.qpos[controller.qpos_indices[name]])
+            for name in LEFT_LEG_JOINTS
+        }
         print("Headless replay complete.")
         print("Final right arm positions:", final_right)
         print("Final left arm positions:", final_left)
+        print("Final right leg positions:", final_right_leg)
+        print("Final left leg positions:", final_left_leg)
         print("Final waist position:", final_waist)
         return {
             "right": final_right,
             "left": final_left,
             "right_gripper": final_right_gripper,
             "left_gripper": final_left_gripper,
+            "right_leg": final_right_leg,
+            "left_leg": final_left_leg,
             "waist": final_waist,
         }
 
@@ -319,17 +376,23 @@ def replay(csv_path, speed=1.0, headless=False, settle_sec=0.5):
             # Final defensive validation before sending to controller
             right_tgt = _validate_targets(frames[idx]["right_targets"], RIGHT_CONTROL_JOINTS, "right")
             left_tgt = _validate_targets(frames[idx]["left_targets"], LEFT_CONTROL_JOINTS, "left")
+            right_leg_tgt = _validate_targets(frames[idx].get("right_leg_targets", {}), RIGHT_LEG_JOINTS, "right_leg")
+            left_leg_tgt = _validate_targets(frames[idx].get("left_leg_targets", {}), LEFT_LEG_JOINTS, "left_leg")
             waist_target = _clamp_waist_target(frames[idx].get("waist_target", 0.0))
-            controller.step(right_tgt, left_tgt, waist_target=waist_target)
+            controller.step(right_tgt, left_tgt, waist_target=waist_target,
+                          right_leg_targets=right_leg_tgt, left_leg_targets=left_leg_tgt)
             viewer.sync()
 
             if idx >= len(frames) - 1 and elapsed > duration + 1.0:
                 print("\nReplay finished. Press ESC or close the viewer window to exit.")
                 final_right = _validate_targets(frames[-1]["right_targets"], RIGHT_CONTROL_JOINTS, "right")
                 final_left = _validate_targets(frames[-1]["left_targets"], LEFT_CONTROL_JOINTS, "left")
+                final_right_leg = _validate_targets(frames[-1].get("right_leg_targets", {}), RIGHT_LEG_JOINTS, "right_leg")
+                final_left_leg = _validate_targets(frames[-1].get("left_leg_targets", {}), LEFT_LEG_JOINTS, "left_leg")
                 final_waist = _clamp_waist_target(frames[-1].get("waist_target", 0.0))
                 while viewer.is_running() and running:
-                    controller.step(final_right, final_left, waist_target=final_waist)
+                    controller.step(final_right, final_left, waist_target=final_waist,
+                                  right_leg_targets=final_right_leg, left_leg_targets=final_left_leg)
                     viewer.sync()
                     time.sleep(0.01)
                 break

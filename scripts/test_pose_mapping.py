@@ -1704,58 +1704,50 @@ def test_adaptive_hand_detection_schedule():
 # STAGE 3: G1 WAIST YAW TRACKING TESTS
 # =====================================================================
 
-def make_waist_landmarks(shoulder_vec_x, shoulder_vec_z, hip_vec_x, hip_vec_z):
-    """Create fake world landmarks for waist yaw testing.
+def make_waist_landmarks(shoulder_vec_x, shoulder_vec_z):
+    """Create fake world landmarks for waist yaw testing (shoulder-only).
     Mirrored MediaPipe indices:
       11=user right shoulder, 12=user left shoulder
-      23=user right hip,      24=user left hip
     Frame: +X right, +Y down, -Z forward toward camera (+Z away).
 
     Args:
-        shoulder_vec_x, shoulder_vec_z: Vector from user's left to right shoulder in X-Z plane
-        hip_vec_x, hip_vec_z: Vector from user's left to right hip in X-Z plane
+        shoulder_vec_x, shoulder_vec_z: Vector from user's LEFT to RIGHT shoulder in X-Z plane
     """
     lms = [FakeLandmark(0, 0, 0) for _ in range(33)]
-    # Shoulders at Y=0, hips at Y=+0.5 (+Y is down)
+    # Shoulders at Y=0
     lms[11] = FakeLandmark(shoulder_vec_x / 2, 0.0, shoulder_vec_z / 2)      # user RIGHT shoulder
     lms[12] = FakeLandmark(-shoulder_vec_x / 2, 0.0, -shoulder_vec_z / 2)    # user LEFT shoulder
-    lms[23] = FakeLandmark(hip_vec_x / 2, 0.5, hip_vec_z / 2)                # user RIGHT hip (23)
-    lms[24] = FakeLandmark(-hip_vec_x / 2, 0.5, -hip_vec_z / 2)              # user LEFT hip (24)
     return lms
 
 
 def test_waist_yaw_from_landmarks_validity():
-    """Test 1: compute_waist_yaw_from_landmarks returns valid angle and MuJoCo-aligned sign."""
+    """Test 1: compute_waist_yaw_from_landmarks returns valid angle and MuJoCo-aligned sign (shoulder-only)."""
     print("\n=== STAGE 3 - Test 1: WAIST YAW FROM LANDMARKS VALIDITY ===")
     from g1_common import compute_waist_yaw_from_landmarks
 
-    # Facing forward toward camera: both L->R vectors point along +X (0, 0 z)
-    lms = make_waist_landmarks(0.4, 0.0, 0.3, 0.0)
+    # Facing forward toward camera: shoulder L->R vector points along +X (0 z)
+    lms = make_waist_landmarks(0.4, 0.0)
     yaw = compute_waist_yaw_from_landmarks(lms)
     assert yaw is not None, "Forward pose should yield valid yaw"
     assert abs(yaw) < 1e-6, f"Forward pose yaw should be 0, got {yaw:.6f}"
 
     # User turned LEFT (CCW from above, matching MuJoCo waist_yaw_joint +Z axis):
     # right shoulder (11) moves forward (-z), left shoulder (12) moves back (+z)
-    # => shoulder_vec = (+0.4*cos(th), -0.4*sin(th)) => atan2(-(-0.4*sin), +0.4*cos) = +pi/4
-    lms = make_waist_landmarks(0.28, -0.28, 0.3, 0.0)
+    # shoulder_vec = (+0.28, -0.28) => atan2(-(-0.28), +0.28) = atan2(0.28, 0.28) = +pi/4
+    lms = make_waist_landmarks(0.28, -0.28)
     yaw_left = compute_waist_yaw_from_landmarks(lms)
     assert yaw_left is not None, "Left rotation should yield valid yaw"
     assert yaw_left > 0.1, f"Left rotation should give positive yaw (+Z_robot), got {yaw_left:.3f}"
     assert abs(yaw_left - np.pi / 4.0) < 0.02, f"Expected +pi/4, got {yaw_left:.4f}"
 
     # User turned RIGHT (CW from above):
-    # right shoulder moves back (+z), left shoulder moves forward (-z) => -pi/4
-    lms = make_waist_landmarks(0.28, 0.28, 0.3, 0.0)
+    # right shoulder moves back (+z), left shoulder moves forward (-z)
+    # shoulder_vec = (+0.28, +0.28) => atan2(-0.28, +0.28) = -pi/4
+    lms = make_waist_landmarks(0.28, 0.28)
     yaw_right = compute_waist_yaw_from_landmarks(lms)
     assert yaw_right is not None, "Right rotation should yield valid yaw"
     assert yaw_right < -0.1, f"Right rotation should give negative yaw (-Z_robot), got {yaw_right:.3f}"
     assert abs(yaw_right + np.pi / 4.0) < 0.02, f"Expected -pi/4, got {yaw_right:.4f}"
-
-    # Whole-body turn (shoulders and hips turn together by +pi/4) -> relative twist = 0
-    lms = make_waist_landmarks(0.28, -0.28, 0.21, -0.21)
-    yaw_same = compute_waist_yaw_from_landmarks(lms)
-    assert yaw_same is not None and abs(yaw_same) < 1e-6, f"Aligned shoulders+hips should give 0 twist, got {yaw_same}"
 
     # No world landmarks -> None
     assert compute_waist_yaw_from_landmarks(None) is None
@@ -1765,7 +1757,19 @@ def test_waist_yaw_from_landmarks_validity():
     lms[11] = None
     assert compute_waist_yaw_from_landmarks(lms) is None
 
-    print("  PASS: Waist yaw computation returns accurate MuJoCo-aligned angles")
+    # Low visibility -> None
+    lms = make_waist_landmarks(0.4, 0.0)
+    lms[11].visibility = 0.3
+    assert compute_waist_yaw_from_landmarks(lms) is None
+    lms[11].visibility = 0.5
+    lms[12].visibility = 0.3
+    assert compute_waist_yaw_from_landmarks(lms) is None
+
+    # Degenerate case (shoulders at same position) -> None
+    lms = make_waist_landmarks(0.0, 0.0)
+    assert compute_waist_yaw_from_landmarks(lms) is None
+
+    print("  PASS: Waist yaw computation returns accurate MuJoCo-aligned angles (shoulder-only)")
 
 
 def test_waist_deadband_behavior():
@@ -2458,6 +2462,191 @@ def test_live_waist_controller_actuation(controller):
     print(f"  PASS: Live waist PD actuation verified (+0.45->{q_left:+.3f}, -0.45->{q_right:+.3f}, None->{q_home:+.3f})")
 
 
+def make_full_leg_landmarks(
+    r_hip=(0.1, 0.0, 0.0), r_knee=(0.1, 0.4, 0.0), r_ankle=(0.1, 0.8, 0.0),
+    l_hip=(-0.1, 0.0, 0.0), l_knee=(-0.1, 0.4, 0.0), l_ankle=(-0.1, 0.8, 0.0),
+    r_vis=1.0, l_vis=1.0,
+):
+    """Create 33 mirrored MediaPipe pose landmarks for bilateral leg testing."""
+    from g1_common import RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE
+    lms = [FakeLandmark(0.0, 0.0, 0.0, visibility=1.0) for _ in range(33)]
+    lms[RIGHT_HIP] = FakeLandmark(*r_hip, visibility=r_vis)
+    lms[RIGHT_KNEE] = FakeLandmark(*r_knee, visibility=r_vis)
+    lms[RIGHT_ANKLE] = FakeLandmark(*r_ankle, visibility=r_vis)
+    lms[LEFT_HIP] = FakeLandmark(*l_hip, visibility=l_vis)
+    lms[LEFT_KNEE] = FakeLandmark(*l_knee, visibility=l_vis)
+    lms[LEFT_ANKLE] = FakeLandmark(*l_ankle, visibility=l_vis)
+    return lms
+
+
+def test_leg_mapping_and_mirrored_indices(controller):
+    """Stage 4.1 Test 1: Mirrored leg landmark indices and joint angle signs match MuJoCo XML."""
+    print("\n=== STAGE 4.1 - Test 1: LEG MAPPING & MIRRORED INDICES ===")
+    from g1_common import (
+        RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE,
+        compute_raw_leg_angles, map_legs_to_joints,
+    )
+
+    # Confirm mirrored landmark indices match arms (11=R, 12=L -> 23=R, 24=L)
+    assert (RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE) == (23, 25, 27)
+    assert (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE) == (24, 26, 28)
+
+    # Neutral standing
+    neutral_lms = make_full_leg_landmarks()
+    mapped = map_legs_to_joints(neutral_lms, controller.joint_ranges)
+    assert abs(mapped["right_hip_pitch_joint"]) < 1e-4
+    assert abs(mapped["right_hip_roll_joint"]) < 1e-4
+    assert abs(mapped["right_knee_joint"]) < 1e-4
+    assert abs(mapped["left_hip_pitch_joint"]) < 1e-4
+    assert abs(mapped["left_hip_roll_joint"]) < 1e-4
+    assert abs(mapped["left_knee_joint"]) < 1e-4
+
+    # Right forward raise (thigh +45 deg forward toward -z_mp, shin vertical) -> negative hip_pitch, positive knee
+    fwd_lms = make_full_leg_landmarks(
+        r_hip=(0.1, 0.0, 0.0), r_knee=(0.1, 0.28, -0.28), r_ankle=(0.1, 0.68, -0.28),
+    )
+    raw_r = compute_raw_leg_angles(fwd_lms, side="right")
+    assert raw_r["right_hip_pitch_joint"] < -0.7, f"Expected negative pitch on forward raise, got {raw_r['right_hip_pitch_joint']}"
+    assert raw_r["right_knee_joint"] > 0.7, f"Expected positive knee on bend, got {raw_r['right_knee_joint']}"
+
+    # Side abduction: right (+x_mp) -> NEGATIVE roll; left (-x_mp) -> POSITIVE roll
+    abd_lms = make_full_leg_landmarks(
+        r_hip=(0.1, 0.0, 0.0), r_knee=(0.3, 0.35, 0.0), r_ankle=(0.5, 0.70, 0.0),
+        l_hip=(-0.1, 0.0, 0.0), l_knee=(-0.3, 0.35, 0.0), l_ankle=(-0.5, 0.70, 0.0),
+    )
+    raw_r_abd = compute_raw_leg_angles(abd_lms, side="right")
+    raw_l_abd = compute_raw_leg_angles(abd_lms, side="left")
+    assert raw_r_abd["right_hip_roll_joint"] < -0.4, f"Right abduct must be negative roll, got {raw_r_abd['right_hip_roll_joint']}"
+    assert raw_l_abd["left_hip_roll_joint"] > 0.4, f"Left abduct must be positive roll, got {raw_l_abd['left_hip_roll_joint']}"
+
+    # Invalid / NaN safety
+    bad_lms = make_full_leg_landmarks(r_knee=(0.1, float("nan"), 0.0))
+    safe_r = compute_raw_leg_angles(bad_lms, side="right")
+    assert all(np.isfinite(v) for v in safe_r.values())
+    print("  PASS: Mirrored leg indices, pitch/roll/knee signs, and NaN safety verified")
+
+
+def test_leg_visibility_and_tracker_hold_on_loss(controller):
+    """Stage 4.1 Test 2: Independent leg visibility, blip resilience, >0.5s freeze, and smooth resume."""
+    print("\n=== STAGE 4.1 - Test 2: LEG VISIBILITY & INDEPENDENT HOLD-ON-LOSS ===")
+    from g1_common import BilateralLegTracker, check_bilateral_leg_landmark_visibility
+
+    both = make_full_leg_landmarks(r_vis=0.9, l_vis=0.9)
+    r_only = make_full_leg_landmarks(r_vis=0.9, l_vis=0.1)
+    l_only = make_full_leg_landmarks(r_vis=0.1, l_vis=0.9)
+    neither = make_full_leg_landmarks(r_vis=0.1, l_vis=0.1)
+
+    assert check_bilateral_leg_landmark_visibility(both, both) == (True, True)
+    assert check_bilateral_leg_landmark_visibility(r_only, r_only) == (True, False)
+    assert check_bilateral_leg_landmark_visibility(l_only, l_only) == (False, True)
+    assert check_bilateral_leg_landmark_visibility(neither, neither) == (False, False)
+
+    bt = BilateralLegTracker(controller.joint_ranges)
+    raised = make_full_leg_landmarks(
+        r_hip=(0.1, 0.0, 0.0), r_knee=(0.1, 0.28, -0.28), r_ankle=(0.1, 0.68, -0.28),
+        l_hip=(-0.1, 0.0, 0.0), l_knee=(-0.1, 0.28, -0.28), l_ankle=(-0.1, 0.68, -0.28),
+    )
+    for i in range(40):
+        bt.process_frame(raised, True, True, 1.0 + i * 0.033)
+    assert bt.right.tracking_active and bt.left.tracking_active
+    r_before = bt.right.get_targets()["right_hip_pitch_joint"]
+    l_before = bt.left.get_targets()["left_hip_pitch_joint"]
+    assert r_before < -0.5 and l_before < -0.5
+
+    # Hide left leg past 0.5s timeout while right leg returns to straight standing
+    neutral_right_only = make_full_leg_landmarks(r_vis=0.9, l_vis=0.1)
+    for i in range(25):  # 25 * 0.033 = 0.825s > 0.5s
+        bt.process_frame(neutral_right_only, True, False, 2.35 + i * 0.033)
+    assert bt.right.tracking_active is True
+    assert bt.left.tracking_active is False
+    assert abs(bt.left.get_targets()["left_hip_pitch_joint"] - l_before) < 1e-6, "Hidden left leg must freeze"
+    assert abs(bt.right.get_targets()["right_hip_pitch_joint"]) < 0.15, "Visible right leg must continue moving"
+    print("  PASS: Independent leg tracking, freeze past >0.5s, and unaffected opposite leg verified")
+
+
+def test_leg_mujoco_actuation_no_pelvis_lock(controller):
+    """Stage 4.1 Test 3: MuJoCo physically moves both legs independently (no pelvis-hip collision lock)."""
+    print("\n=== STAGE 4.1 - Test 3: LIVE MUJOCO LEG ACTUATION ===")
+    from g1_common import LEFT_LEG_JOINTS, RIGHT_LEG_JOINTS, RIGHT_ARM_JOINTS, LEFT_ARM_JOINTS
+
+    r_arm = {n: (1.25 if "elbow" in n else (-0.15 if "roll" in n else 0.0)) for n in RIGHT_ARM_JOINTS}
+    l_arm = {n: (1.25 if "elbow" in n else (0.15 if "roll" in n else 0.0)) for n in LEFT_ARM_JOINTS}
+
+    # 1. Move RIGHT leg only (forward hip pitch -0.6, knee +1.0, outward abduct -0.4); left leg stays at 0
+    controller.reset_to_standing_pose(r_arm, l_arm)
+    rl_tgt = {n: 0.0 for n in RIGHT_LEG_JOINTS}
+    rl_tgt["right_hip_pitch_joint"] = -0.6
+    rl_tgt["right_hip_roll_joint"] = -0.4
+    rl_tgt["right_knee_joint"] = 1.0
+    ll_zero = {n: 0.0 for n in LEFT_LEG_JOINTS}
+    for _ in range(600):
+        controller.step(r_arm, l_arm, right_leg_targets=rl_tgt, left_leg_targets=ll_zero)
+
+    rq_hp = float(controller.data.qpos[controller.qpos_indices["right_hip_pitch_joint"]])
+    rq_hr = float(controller.data.qpos[controller.qpos_indices["right_hip_roll_joint"]])
+    rq_kn = float(controller.data.qpos[controller.qpos_indices["right_knee_joint"]])
+    lq_hp = float(controller.data.qpos[controller.qpos_indices["left_hip_pitch_joint"]])
+    assert rq_hp < -0.5, f"Right hip_pitch blocked (pelvis collision?): got {rq_hp:.3f}"
+    assert rq_hr < -0.3, f"Right hip_roll failed to abduct: got {rq_hr:.3f}"
+    assert rq_kn > 0.9, f"Right knee failed to flex: got {rq_kn:.3f}"
+    assert abs(lq_hp) < 0.05, f"Left hip_pitch drifted when stationary: {lq_hp:.3f}"
+
+    # 2. Move LEFT leg independently (forward hip pitch -0.6, abduct +0.4, knee +1.0)
+    ll_tgt = {n: 0.0 for n in LEFT_LEG_JOINTS}
+    ll_tgt["left_hip_pitch_joint"] = -0.6
+    ll_tgt["left_hip_roll_joint"] = 0.4
+    ll_tgt["left_knee_joint"] = 1.0
+    for _ in range(600):
+        controller.step(r_arm, l_arm, right_leg_targets=rl_tgt, left_leg_targets=ll_tgt)
+    lq_hp2 = float(controller.data.qpos[controller.qpos_indices["left_hip_pitch_joint"]])
+    lq_hr2 = float(controller.data.qpos[controller.qpos_indices["left_hip_roll_joint"]])
+    lq_kn2 = float(controller.data.qpos[controller.qpos_indices["left_knee_joint"]])
+    assert lq_hp2 < -0.5, f"Left hip_pitch blocked: got {lq_hp2:.3f}"
+    assert lq_hr2 > 0.3, f"Left hip_roll failed to abduct: got {lq_hr2:.3f}"
+    assert lq_kn2 > 0.9, f"Left knee failed to flex: got {lq_kn2:.3f}"
+
+    print(
+        f"  PASS: Both legs move freely in MuJoCo (R: hp={rq_hp:+.2f} hr={rq_hr:+.2f} kn={rq_kn:+.2f}, "
+        f"L: hp={lq_hp2:+.2f} hr={lq_hr2:+.2f} kn={lq_kn2:+.2f})"
+    )
+
+
+def test_leg_csv_recording_and_replay(controller):
+    """Stage 4.1 Test 4: CSV recording stores leg targets at end of header and replay drives legs in MuJoCo."""
+    print("\n=== STAGE 4.1 - Test 4: LEG CSV RECORDING & REPLAY ===")
+    from g1_common import LEFT_LEG_JOINTS, RIGHT_LEG_JOINTS
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = SessionRecorder(recordings_dir=tmpdir)
+        csv_path = rec.start()
+        lms = make_full_leg_landmarks(
+            r_hip=(0.1, 0.0, 0.0), r_knee=(0.1, 0.28, -0.28), r_ankle=(0.1, 0.68, -0.28),
+            l_hip=(-0.1, 0.0, 0.0), l_knee=(-0.1, 0.4, 0.0), l_ankle=(-0.1, 0.8, 0.0),
+        )
+        r_leg = {n: 0.0 for n in RIGHT_LEG_JOINTS}
+        r_leg["right_hip_pitch_joint"] = -0.6
+        r_leg["right_knee_joint"] = 0.9
+        l_leg = {n: 0.0 for n in LEFT_LEG_JOINTS}
+        rec.log_frame(
+            lms,
+            {"right_shoulder_pitch_joint": 0.0, "right_shoulder_roll_joint": 0.0, "right_elbow_joint": 1.25},
+            {"left_shoulder_pitch_joint": 0.0, "left_shoulder_roll_joint": 0.0, "left_elbow_joint": 1.25},
+            {n: (1.25 if "elbow" in n else 0.0) for n in RIGHT_ARM_JOINTS},
+            {n: (1.25 if "elbow" in n else 0.0) for n in LEFT_ARM_JOINTS},
+            True, True,
+            raw_right_leg=r_leg, raw_left_leg=l_leg,
+            targets_right_leg=r_leg, targets_left_leg=l_leg,
+            tracking_right_leg_valid=True, tracking_left_leg_valid=True,
+        )
+        rec.stop()
+
+        final = replay(csv_path, speed=1.0, headless=True, settle_sec=1.0)
+        assert final["right_leg"]["right_hip_pitch_joint"] < -0.45
+        assert final["right_leg"]["right_knee_joint"] > 0.75
+        assert abs(final["left_leg"]["left_hip_pitch_joint"]) < 0.1
+    print("  PASS: Leg CSV recording and headless MuJoCo replay verified")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -2502,7 +2691,12 @@ def main():
     test_waist_with_hand_tracking_integration()
     test_waist_edge_cases()
     test_live_waist_controller_actuation(controller)
-    print("\n=== ALL PART 1, BILATERAL & HAND DETECTION + STAGE 2 FINAL + STAGE 3 WAIST AUTOMATED VALIDATIONS PASSED ===")
+    # Stage 4.1: Bilateral leg tracking & MuJoCo actuation
+    test_leg_mapping_and_mirrored_indices(controller)
+    test_leg_visibility_and_tracker_hold_on_loss(controller)
+    test_leg_mujoco_actuation_no_pelvis_lock(controller)
+    test_leg_csv_recording_and_replay(controller)
+    print("\n=== ALL PART 1, STAGE 2, STAGE 3 & STAGE 4.1 AUTOMATED VALIDATIONS PASSED ===")
 
 
 if __name__ == "__main__":

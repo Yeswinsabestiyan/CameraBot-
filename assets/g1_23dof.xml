@@ -292,4 +292,13 @@
     <light pos="1 0 3.5" dir="0 0 -1" directional="true"/>
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
   </worldbody>
+
+  <!-- Fixed-base pelvis is welded to world (weldid=0), which bypasses MJCF filterparent
+       between pelvis and its child hip links; exclude those parent-child pairs so hips can flex freely. -->
+  <contact>
+    <exclude body1="pelvis" body2="left_hip_pitch_link"/>
+    <exclude body1="pelvis" body2="right_hip_pitch_link"/>
+    <exclude body1="pelvis" body2="left_hip_roll_link"/>
+    <exclude body1="pelvis" body2="right_hip_roll_link"/>
+  </contact>
 </mujoco>

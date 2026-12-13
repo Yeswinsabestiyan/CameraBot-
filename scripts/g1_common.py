@@ -33,9 +33,16 @@ LEFT_SHOULDER = 12
 LEFT_ELBOW = 14
 LEFT_WRIST = 16
 
-# MediaPipe hip landmarks for waist tracking (mirrored webcam swaps anatomical L/R like shoulders)
+# Lower-body landmarks (MediaPipe Pose 33 landmarks)
+# In horizontally mirrored webcam frame (cv2.flip(frame, 1)), matching RIGHT_SHOULDER=11 / LEFT_SHOULDER=12:
+#   landmarks 23, 25, 27 = user's RIGHT hip, knee, ankle (right half of mirrored image)
+#   landmarks 24, 26, 28 = user's LEFT hip, knee, ankle (left half of mirrored image)
 RIGHT_HIP = 23
+RIGHT_KNEE = 25
+RIGHT_ANKLE = 27
 LEFT_HIP = 24
+LEFT_KNEE = 26
+LEFT_ANKLE = 28
 
 # MediaPipe Hand Landmarker landmark indices (21 landmarks per hand)
 # Wrist = 0, Thumb tip = 4, Index tip = 8, Middle tip = 12, Ring tip = 16, Pinky tip = 20
@@ -73,6 +80,23 @@ HAND_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "hand_calibration.j
 # Waist calibration defaults
 DEFAULT_WAIST_CALIBRATION = {"neutral_waist_yaw": 0.0}
 WAIST_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "waist_calibration.json")
+
+# Leg neutral positions (matching SAFE_STANDING_POSE)
+LEG_NEUTRAL_HIP_PITCH = 0.0
+LEG_NEUTRAL_HIP_ROLL = 0.0
+LEG_NEUTRAL_HIP_YAW = 0.0
+LEG_NEUTRAL_KNEE = 0.0
+LEG_NEUTRAL_ANKLE_PITCH = 0.0
+LEG_NEUTRAL_ANKLE_ROLL = 0.0
+
+# Leg calibration defaults (neutral standing pose - legs straight, hip pitch/roll at 0)
+DEFAULT_LEG_CALIBRATION = {
+    "right_hip_pitch_joint": LEG_NEUTRAL_HIP_PITCH,
+    "right_hip_roll_joint": LEG_NEUTRAL_HIP_ROLL,
+    "left_hip_pitch_joint": LEG_NEUTRAL_HIP_PITCH,
+    "left_hip_roll_joint": LEG_NEUTRAL_HIP_ROLL,
+}
+LEG_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "leg_calibration.json")
 
 # ===================== G1 JOINT DEFINITIONS =====================
 RIGHT_ARM_JOINTS = [
@@ -115,11 +139,53 @@ ALL_CONTROL_JOINTS = RIGHT_CONTROL_JOINTS + LEFT_CONTROL_JOINTS
 # Waist yaw joint
 WAIST_YAW_JOINT = "waist_yaw_joint"
 
+# ===================== LOWER-BODY JOINT DEFINITIONS =====================
+# Lower-body joints (12 DOF - 6 per leg) from g1_23dof.xml
+RIGHT_LEG_JOINTS = [
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+]
+
+LEFT_LEG_JOINTS = [
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+]
+
+ALL_LEG_JOINTS = RIGHT_LEG_JOINTS + LEFT_LEG_JOINTS
+
 # Waist tracking constants
 WAIST_YAW_LIMIT = 1.0          # Conservative limit (MJCF allows ±2.618)
 WAIST_DEADBAND = 0.05          # rad (~3 deg)
 WAIST_EMA_ALPHA = 0.25         # Smoothing factor
 WAIST_MAX_SPEED = 2.0          # rad/s maximum angular speed
+
+# ===================== LEG TRACKING CONSTANTS =====================
+# Conservative software limits (MJCF ranges are wider)
+# Hip pitch: -2.53 to 2.88 (left), -2.53 to 2.88 (right) -> use ±1.0 for tracking
+# Hip roll: -0.52 to 2.97 (left), -2.97 to 0.52 (right) -> use ±0.5 for tracking
+# Hip yaw: ±2.76 -> keep at 0.0 (neutral) for now
+# Knee: -0.087 to 2.88 -> use 0.0 to 2.5 for tracking (no hyperextension)
+# Ankle pitch: -0.87 to 0.52 -> keep at 0.0 (neutral) for now
+# Ankle roll: ±0.26 -> keep at 0.0 (neutral) for now
+
+LEG_HIP_PITCH_LIMIT = 1.0          # Conservative tracking limit
+LEG_HIP_ROLL_LIMIT = 0.5           # Conservative tracking limit
+LEG_KNEE_LIMIT = 2.5               # Max knee flexion for tracking
+LEG_DEADBAND = 0.03                # rad (~1.7 deg)
+LEG_EMA_ALPHA = 0.2                # Slightly slower smoothing for stability
+LEG_MAX_SPEED = 3.0                # rad/s maximum angular speed
+
+# Resume ramp constants (shared with arm/waist tracking in pose_to_mujoco.py)
+RESUME_RAMP_FRAMES = 25            # Frames to ramp up smoothing after tracking loss
+BASE_SMOOTHING_ALPHA = 0.25        # Base smoothing factor for resume ramp
 
 # In g1_23dof.xml, at right_elbow_joint == 0.0 the forearm points forward (+X)
 # at an interior angle of ~100.6 deg (1.756 rad) from the upper arm.
@@ -491,27 +557,32 @@ def normalize_angle(angle):
 
 def compute_waist_yaw_from_landmarks(world_landmarks, min_visibility=0.5):
     """
-    Compute torso yaw (twist) from MediaPipe world landmarks.
+    Compute waist yaw angle from shoulder landmarks only in the horizontal (X-Z) plane.
 
-    Uses shoulder line (landmarks 11, 12) and hip line (landmarks 23, 24).
-    Returns torso twist in radians (shoulder_angle - hip_angle), normalized to [-pi, pi],
-    matching MuJoCo waist_yaw_joint (+Z up: positive = torso rotated left / CCW from above).
-    Returns None if landmarks are missing, invisible, or collinear/degenerate.
+    Uses MediaPipe world landmarks (3D coordinates in meters) with the following indices:
+    - RIGHT_SHOULDER (11) - user's right shoulder
+    - LEFT_SHOULDER (12) - user's left shoulder
+
+    The waist yaw is calculated as the angle of the shoulder line (left to right shoulder)
+    projected onto the X-Z plane (horizontal plane). This assumes the pelvis faces the
+    camera and the shoulder line angle indicates torso rotation in the horizontal plane.
+
+    Returns:
+        Waist yaw angle in radians (positive = counter-clockwise when viewed from above,
+        matching MuJoCo waist_yaw_joint convention: +Z up, positive = torso rotated left),
+        or None if landmarks are invalid or below visibility threshold.
     """
     if world_landmarks is None or len(world_landmarks) < 33:
         return None
 
-    # Get shoulder and hip landmarks
+    # Get shoulder landmarks only
     # Note: webcam frame is horizontally mirrored (cv2.flip(frame, 1)):
     #   landmark 11 = user's right shoulder, landmark 12 = user's left shoulder
-    #   landmark 23 = user's right hip,      landmark 24 = user's left hip
     lm_r_shoulder = world_landmarks[RIGHT_SHOULDER]   # 11
     lm_l_shoulder = world_landmarks[LEFT_SHOULDER]    # 12
-    lm_r_hip = world_landmarks[RIGHT_HIP]             # 23
-    lm_l_hip = world_landmarks[LEFT_HIP]              # 24
 
-    # Check visibility
-    for lm in (lm_r_shoulder, lm_l_shoulder, lm_l_hip, lm_r_hip):
+    # Check visibility for both shoulders
+    for lm in (lm_r_shoulder, lm_l_shoulder):
         vis = getattr(lm, "visibility", None)
         if vis is None or not np.isfinite(vis) or vis < min_visibility:
             return None
@@ -520,34 +591,28 @@ def compute_waist_yaw_from_landmarks(world_landmarks, min_visibility=0.5):
         if not (np.isfinite(lm.x) and np.isfinite(lm.y) and np.isfinite(lm.z)):
             return None
 
-    # Vectors pointing from user's left side to user's right side (+X_mp at neutral)
+    # Vector from left shoulder to right shoulder (user's right = +X_mp at neutral)
+    # In mirrored MediaPipe world frame:
+    #   +x_mp: user's right side, +y_mp: down, -z_mp: forward toward camera (+z_mp away)
     shoulder_vec = np.array([
         lm_r_shoulder.x - lm_l_shoulder.x,
         lm_r_shoulder.y - lm_l_shoulder.y,
         lm_r_shoulder.z - lm_l_shoulder.z,
     ], dtype=float)
 
-    hip_vec = np.array([
-        lm_r_hip.x - lm_l_hip.x,
-        lm_r_hip.y - lm_l_hip.y,
-        lm_r_hip.z - lm_l_hip.z,
-    ], dtype=float)
-
-    # Check for near-zero vectors in horizontal X-Z plane
+    # Check for near-zero vector in horizontal X-Z plane
     shoulder_norm = float(np.linalg.norm([shoulder_vec[0], shoulder_vec[2]]))
-    hip_norm = float(np.linalg.norm([hip_vec[0], hip_vec[2]]))
-    if shoulder_norm < MIN_VECTOR_NORM or hip_norm < MIN_VECTOR_NORM:
+    if shoulder_norm < MIN_VECTOR_NORM:
         return None
 
-    # Mirrored MediaPipe world frame (matches mp_to_robot_vector):
-    #   +x_mp: user's right side, +y_mp: down, -z_mp: forward toward camera (+z_mp away)
-    # Turning left (+Z_robot) moves right side forward (-z_mp) and left side back (+z_mp),
-    # so atan2(-vec_z, vec_x) gives positive yaw for left turn and negative yaw for right turn.
+    # Calculate shoulder line angle in X-Z plane
+    # atan2(-vec_z, vec_x) gives positive yaw for left turn (user turns left),
+    # negative yaw for right turn (user turns right)
+    # This matches MuJoCo waist_yaw_joint: +Z up, positive = torso rotated left (CCW)
     shoulder_angle = float(np.arctan2(-shoulder_vec[2], shoulder_vec[0]))
-    hip_angle = float(np.arctan2(-hip_vec[2], hip_vec[0]))
 
-    twist = normalize_angle(shoulder_angle - hip_angle)
-    return twist
+    # Return the shoulder angle directly (no hip subtraction for shoulder-only tracking)
+    return normalize_angle(shoulder_angle)
 
 
 def load_waist_calibration(calibration_file=WAIST_CALIBRATION_FILE):
@@ -600,6 +665,83 @@ def save_waist_calibration(calibration, calibration_file=WAIST_CALIBRATION_FILE)
         return True
     except Exception as exc:
         print(f"[WAIST CALIBRATION] Failed to save: {exc}")
+        return False
+
+
+# ===================== LEG CALIBRATION I/O =====================
+def compute_leg_calibration_offsets(landmarks, waist_yaw=0.0):
+    """Compute neutral pose offsets from a natural standing pose.
+
+    For legs, the neutral standing pose has:
+    - Hip pitch ~ 0.0 (legs straight down)
+    - Hip roll ~ 0.0 (legs vertical, no abduction)
+    - Knee ~ 0.0 (straight legs)
+    - Hip yaw, ankle pitch, ankle roll are kept at 0.0 (not tracked)
+
+    Args:
+        landmarks: MediaPipe world landmarks
+        waist_yaw: Torso yaw angle (radians) to compensate for.
+    """
+    raw_right = compute_raw_leg_angles(landmarks, side="right", waist_yaw=waist_yaw)
+    raw_left = compute_raw_leg_angles(landmarks, side="left", waist_yaw=waist_yaw)
+    return {
+        "right_hip_pitch_joint": float(raw_right["right_hip_pitch_joint"] - LEG_NEUTRAL_HIP_PITCH),
+        "right_hip_roll_joint": float(raw_right["right_hip_roll_joint"] - LEG_NEUTRAL_HIP_ROLL),
+        "left_hip_pitch_joint": float(raw_left["left_hip_pitch_joint"] - LEG_NEUTRAL_HIP_PITCH),
+        "left_hip_roll_joint": float(raw_left["left_hip_roll_joint"] - LEG_NEUTRAL_HIP_ROLL),
+    }
+
+
+def load_leg_calibration(calibration_file=LEG_CALIBRATION_FILE):
+    """Load leg neutral pose offsets from JSON, safely falling back to zero offsets on error."""
+    defaults = dict(DEFAULT_LEG_CALIBRATION)
+    if not os.path.exists(calibration_file):
+        print(f"[LEG CALIBRATION] No calibration file at {calibration_file}; using zero offsets.")
+        return defaults
+
+    try:
+        with open(calibration_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Calibration JSON root must be an object/dict")
+
+        for key in DEFAULT_LEG_CALIBRATION:
+            if key in data:
+                val = float(data[key])
+                if not np.isfinite(val):
+                    raise ValueError(f"Non-finite value for {key}: {val}")
+                defaults[key] = val
+
+        print(f"[LEG CALIBRATION] Loaded from {calibration_file}")
+        for key, val in defaults.items():
+            print(f"  {key}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
+        return defaults
+    except Exception as exc:
+        print(f"[LEG CALIBRATION] Invalid file at {calibration_file} ({exc}); using defaults.")
+        return dict(DEFAULT_LEG_CALIBRATION)
+
+
+def save_leg_calibration(calibration, calibration_file=LEG_CALIBRATION_FILE):
+    """Save leg neutral pose calibration to JSON."""
+    clean_cal = dict(DEFAULT_LEG_CALIBRATION)
+    for key in DEFAULT_LEG_CALIBRATION:
+        val = float(calibration.get(key, DEFAULT_LEG_CALIBRATION[key]))
+        if not np.isfinite(val):
+            print(f"[LEG CALIBRATION] Failed to save: non-finite value for {key}")
+            return False
+        clean_cal[key] = val
+
+    try:
+        abs_file = os.path.abspath(calibration_file)
+        os.makedirs(os.path.dirname(abs_file), exist_ok=True)
+        with open(abs_file, "w", encoding="utf-8") as f:
+            json.dump(clean_cal, f, indent=2)
+        print(f"[LEG CALIBRATION] Saved to {abs_file}")
+        for key, val in clean_cal.items():
+            print(f"  {key}: {val:+.3f} rad ({np.degrees(val):+.1f} deg)")
+        return True
+    except Exception as exc:
+        print(f"[LEG CALIBRATION] Failed to save: {exc}")
         return False
 
 
@@ -695,6 +837,221 @@ class WaistTracker:
         self.last_valid_time = 0.0
         self.tracking_active = False
         self.was_tracking_lost = True
+
+
+# ===================== LEG TRACKER =====================
+class LegTracker:
+    """Independent per-leg tracking state with hold-on-loss, smooth resume, EMA smoothing, deadband, and rate limiting.
+
+    Tracks 3 active joints per leg: hip_pitch, hip_roll, knee.
+    Hip yaw, ankle pitch, ankle roll are held at neutral (0.0).
+    """
+
+    def __init__(self, label, leg_joints, neutral_offsets=None,
+                 hip_pitch_limit=LEG_HIP_PITCH_LIMIT, hip_roll_limit=LEG_HIP_ROLL_LIMIT,
+                 knee_limit=LEG_KNEE_LIMIT, deadband=LEG_DEADBAND,
+                 ema_alpha=LEG_EMA_ALPHA, max_speed=LEG_MAX_SPEED):
+        self.label = label  # "Right" or "Left"
+        self.leg_joints = list(leg_joints)
+        self.neutral_offsets = dict(neutral_offsets) if neutral_offsets else {}
+
+        # Active joints (tracked)
+        self.active_joints = [
+            f"{label.lower()}_hip_pitch_joint",
+            f"{label.lower()}_hip_roll_joint",
+            f"{label.lower()}_knee_joint",
+        ]
+        # Passive joints (held at neutral)
+        self.passive_joints = [
+            f"{label.lower()}_hip_yaw_joint",
+            f"{label.lower()}_ankle_pitch_joint",
+            f"{label.lower()}_ankle_roll_joint",
+        ]
+
+        # Limits per joint
+        self.limits = {
+            self.active_joints[0]: float(hip_pitch_limit),
+            self.active_joints[1]: float(hip_roll_limit),
+            self.active_joints[2]: float(knee_limit),
+        }
+
+        # Deadband per active joint
+        self.deadband = {
+            self.active_joints[0]: float(deadband),
+            self.active_joints[1]: float(deadband),
+            self.active_joints[2]: float(deadband),
+        }
+
+        # EMA smoothing
+        self.ema_alpha = float(ema_alpha)
+        # Rate limiting (max angular speed rad/s)
+        self.max_speed = float(max_speed)
+
+        # State
+        self.smoothed = {}
+        # Initialize all joints to neutral/standing pose
+        self.smoothed[self.active_joints[0]] = LEG_NEUTRAL_HIP_PITCH
+        self.smoothed[self.active_joints[1]] = LEG_NEUTRAL_HIP_ROLL
+        self.smoothed[self.active_joints[2]] = LEG_NEUTRAL_KNEE
+        for j in self.passive_joints:
+            self.smoothed[j] = 0.0
+
+        self.prev_raw = {j: 0.0 for j in self.active_joints}
+        self.last_raw = {j: 0.0 for j in self.active_joints}
+        self.last_valid_time = 0.0
+        self.prev_time = 0.0
+        self.tracking_active = False
+        self.was_tracking_lost = True
+        self.resume_counter = 0
+
+    def update(self, valid, mapped_targets, raw_angles, now):
+        """Update leg tracker with new measurements.
+
+        Args:
+            valid: Boolean, True if leg landmarks are valid
+            mapped_targets: Dict of calibrated, limit-clamped targets for this leg
+            raw_angles: Dict of raw (uncalibrated) angles for this leg
+            now: Current time (time.perf_counter())
+        """
+        if valid and mapped_targets is not None and raw_angles is not None:
+            dt = (now - self.prev_time) if (self.prev_time > 0.0 and now > self.prev_time) else (1.0 / 30.0)
+            dt = float(min(dt, 0.25))
+            self.prev_time = now
+            self.last_valid_time = now
+
+            for j in self.active_joints:
+                self.prev_raw[j] = raw_angles.get(j, self.prev_raw[j])
+                self.last_raw[j] = raw_angles.get(j, self.prev_raw[j])
+
+            if self.was_tracking_lost:
+                self.was_tracking_lost = False
+                self.resume_counter = 0
+                print(f"\n[TRACKING] {self.label} leg resumed smoothly.")
+            self.tracking_active = True
+
+            # Ramp up smoothing alpha for smooth resume
+            if self.resume_counter < RESUME_RAMP_FRAMES:
+                self.resume_counter += 1
+                eff_alpha = BASE_SMOOTHING_ALPHA * (self.resume_counter / RESUME_RAMP_FRAMES)
+            else:
+                eff_alpha = self.ema_alpha
+
+            max_delta = self.max_speed * dt
+            for name in self.active_joints:
+                target = mapped_targets.get(name, self.smoothed[name])
+
+                # Apply deadband
+                if abs(target) < self.deadband[name]:
+                    target = 0.0
+
+                # EMA smoothing first, then enforce angular speed limit on output delta
+                candidate = eff_alpha * target + (1.0 - eff_alpha) * self.smoothed[name]
+                delta = candidate - self.smoothed[name]
+                if abs(delta) > max_delta:
+                    candidate = self.smoothed[name] + np.sign(delta) * max_delta
+
+                # Clamp to limits
+                if name in self.limits:
+                    low = 0.0 if "knee" in name else -self.limits[name]
+                    candidate = float(np.clip(candidate, low, self.limits[name]))
+                self.smoothed[name] = float(candidate)
+
+            # Passive joints stay at neutral
+            for name in self.passive_joints:
+                self.smoothed[name] = 0.0
+
+        else:
+            # Hold last valid target immediately; transition to TRACKING LOST after grace period
+            self.check_timeout(now, timeout_sec=0.5)
+
+    def check_timeout(self, now, timeout_sec=0.5):
+        """Check if tracking has timed out and transition to hold state."""
+        if self.tracking_active and (now - self.last_valid_time > timeout_sec):
+            self.tracking_active = False
+            self.was_tracking_lost = True
+            print(f"\n[TRACKING] {self.label} leg TRACKING LOST (timeout) - freezing.")
+            return True
+        return False
+
+    def get_targets(self):
+        """Get current smoothed targets for all 6 leg joints (3 active + 3 passive)."""
+        return dict(self.smoothed)
+
+    def get_active_targets(self):
+        """Get current smoothed targets for the 3 active joints only."""
+        return {j: self.smoothed[j] for j in self.active_joints}
+
+    def is_active(self):
+        return self.tracking_active
+
+    def reset(self):
+        """Reset to neutral standing pose."""
+        self.smoothed[self.active_joints[0]] = LEG_NEUTRAL_HIP_PITCH
+        self.smoothed[self.active_joints[1]] = LEG_NEUTRAL_HIP_ROLL
+        self.smoothed[self.active_joints[2]] = LEG_NEUTRAL_KNEE
+        for j in self.passive_joints:
+            self.smoothed[j] = 0.0
+        self.prev_raw = {j: 0.0 for j in self.active_joints}
+        self.last_raw = {j: 0.0 for j in self.active_joints}
+        self.last_valid_time = 0.0
+        self.prev_time = 0.0
+        self.tracking_active = False
+        self.was_tracking_lost = True
+        self.resume_counter = 0
+
+
+# ===================== BILATERAL LEG TRACKER =====================
+class BilateralLegTracker:
+    """Coordinates independent right- and left-leg pose tracking."""
+
+    def __init__(self, joint_ranges):
+        self.joint_ranges = joint_ranges
+        self.right = LegTracker("Right", RIGHT_LEG_JOINTS)
+        self.left = LegTracker("Left", LEFT_LEG_JOINTS)
+
+    def process_frame(self, world_landmarks, valid_right, valid_left, now,
+                      neutral_offsets=None, waist_yaw=0.0):
+        has_right = bool(valid_right and world_landmarks is not None)
+        has_left = bool(valid_left and world_landmarks is not None)
+
+        mapped = None
+        raw_right = None
+        raw_left = None
+
+        if has_right or has_left:
+            mapped = map_legs_to_joints(
+                world_landmarks,
+                self.joint_ranges,
+                neutral_offsets=neutral_offsets,
+                waist_yaw=waist_yaw,
+            )
+            if has_right:
+                raw_right = compute_raw_leg_angles(world_landmarks, side="right", waist_yaw=waist_yaw)
+            if has_left:
+                raw_left = compute_raw_leg_angles(world_landmarks, side="left", waist_yaw=waist_yaw)
+
+        # Extract right and left targets from mapped
+        right_targets = {}
+        left_targets = {}
+        if mapped:
+            for name in RIGHT_LEG_JOINTS:
+                if name in mapped:
+                    right_targets[name] = mapped[name]
+            for name in LEFT_LEG_JOINTS:
+                if name in mapped:
+                    left_targets[name] = mapped[name]
+
+        self.right.update(has_right, right_targets, raw_right, now)
+        self.left.update(has_left, left_targets, raw_left, now)
+
+    def check_timeouts(self, now, timeout_sec=0.5):
+        r_timed_out = self.right.check_timeout(now, timeout_sec=timeout_sec)
+        l_timed_out = self.left.check_timeout(now, timeout_sec=timeout_sec)
+        return r_timed_out, l_timed_out
+
+    def reset_for_calibration(self):
+        self.right.reset()
+        self.left.reset()
 
 
 # ===================== MUJOCO ROBOT CONTROLLER =====================
@@ -807,18 +1164,26 @@ class G1RobotController:
         torque = kp * (clamped_target - current_pos) - kd * current_vel
         self.data.ctrl[aid] = self.clamp_torque(torque, name)
 
-    def apply_controls(self, right_arm_targets, left_arm_targets=None, waist_target=None):
-        """Apply independent PD control to arms, grippers, optional waist yaw, and standing stabilization."""
+    def apply_controls(self, right_arm_targets, left_arm_targets=None, waist_target=None,
+                         right_leg_targets=None, left_leg_targets=None):
+        """Apply independent PD control to arms, grippers, optional waist yaw, legs, and standing stabilization."""
         if left_arm_targets is None:
             left_arm_targets = DEFAULT_LEFT_ARM_STANDING
 
         active_waist = waist_target is not None and np.isfinite(waist_target)
+        active_right_leg = right_leg_targets is not None
+        active_left_leg = left_leg_targets is not None
 
         for name, target in self.standing_targets.items():
             # Skip gripper joints (controlled via arm targets) and actively tracked waist
             if name in RIGHT_GRIPPER_JOINTS or name in LEFT_GRIPPER_JOINTS:
                 continue
             if active_waist and name == WAIST_YAW_JOINT:
+                continue
+            # Skip actively tracked leg joints
+            if active_right_leg and name in RIGHT_LEG_JOINTS:
+                continue
+            if active_left_leg and name in LEFT_LEG_JOINTS:
                 continue
             self._apply_pd(name, target, STABILIZED_KP[name], STABILIZED_KD[name])
 
@@ -829,6 +1194,18 @@ class G1RobotController:
                 STABILIZED_KP[WAIST_YAW_JOINT],
                 STABILIZED_KD[WAIST_YAW_JOINT],
             )
+
+        if active_right_leg:
+            for name in RIGHT_LEG_JOINTS:
+                target = right_leg_targets.get(name, 0.0)
+                # Use higher gains for tracked leg joints
+                self._apply_pd(name, target, STABILIZED_KP[name], STABILIZED_KD[name])
+
+        if active_left_leg:
+            for name in LEFT_LEG_JOINTS:
+                target = left_leg_targets.get(name, 0.0)
+                # Use higher gains for tracked leg joints
+                self._apply_pd(name, target, STABILIZED_KP[name], STABILIZED_KD[name])
 
         for name in RIGHT_ARM_JOINTS:
             target = right_arm_targets.get(name, 0.0)
@@ -846,9 +1223,11 @@ class G1RobotController:
             target = left_arm_targets.get(name, GRIPPER_OPEN_POS)
             self._apply_pd(name, target, LEFT_GRIPPER_KP[name], LEFT_GRIPPER_KD[name])
 
-    def step(self, right_arm_targets, left_arm_targets=None, waist_target=None):
+    def step(self, right_arm_targets, left_arm_targets=None, waist_target=None,
+             right_leg_targets=None, left_leg_targets=None):
         """Apply controls and advance MuJoCo physics by one step."""
-        self.apply_controls(right_arm_targets, left_arm_targets, waist_target=waist_target)
+        self.apply_controls(right_arm_targets, left_arm_targets, waist_target=waist_target,
+                          right_leg_targets=right_leg_targets, left_leg_targets=left_leg_targets)
         mujoco.mj_step(self.model, self.data)
 
 
@@ -953,6 +1332,99 @@ def check_bilateral_landmark_visibility(image_landmarks, world_landmarks=None, m
     return (
         check_right_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
         check_left_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
+    )
+
+
+# ===================== LEG LANDMARK VALIDITY =====================
+def are_leg_vectors_valid(
+    landmarks,
+    min_norm=MIN_VECTOR_NORM,
+    indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
+):
+    """Return True if hip, knee, ankle exist, are finite, and have non-zero segments."""
+    if landmarks is None or len(landmarks) <= max(indices):
+        return False
+    pts = []
+    for idx in indices:
+        lm = landmarks[idx]
+        if lm.x is None or lm.y is None or lm.z is None:
+            return False
+        pt = np.array([lm.x, lm.y, lm.z], dtype=float)
+        if not np.all(np.isfinite(pt)):
+            return False
+        pts.append(pt)
+    hk = pts[1] - pts[0]
+    ka = pts[2] - pts[1]
+    return float(np.linalg.norm(hk)) >= min_norm and float(np.linalg.norm(ka)) >= min_norm
+
+
+def are_left_leg_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
+    """Return True if left hip, knee, ankle exist, are finite, and have non-zero segments."""
+    return are_leg_vectors_valid(
+        landmarks,
+        min_norm=min_norm,
+        indices=(LEFT_HIP, LEFT_KNEE, LEFT_ANKLE),
+    )
+
+
+def check_leg_landmark_visibility(
+    image_landmarks,
+    world_landmarks=None,
+    min_visibility=0.35,
+    indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
+):
+    """Validate visibility and geometry of leg landmarks for the given landmark indices."""
+    if image_landmarks is None or len(image_landmarks) <= max(indices):
+        return False
+
+    for idx in indices:
+        lm = image_landmarks[idx]
+        vis = getattr(lm, "visibility", None)
+        if vis is None or not np.isfinite(vis) or vis <= min_visibility:
+            return False
+        if lm.x is None or lm.y is None or not (np.isfinite(lm.x) and np.isfinite(lm.y)):
+            return False
+
+    if world_landmarks is not None:
+        if not are_leg_vectors_valid(world_landmarks, indices=indices):
+            return False
+        for idx in indices:
+            wlm = world_landmarks[idx]
+            wvis = getattr(wlm, "visibility", None)
+            if wvis is not None and (not np.isfinite(wvis) or wvis <= min_visibility):
+                return False
+    else:
+        if not are_leg_vectors_valid(image_landmarks, indices=indices):
+            return False
+
+    return True
+
+
+def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.35):
+    """Validate visibility and 3D geometry of right-leg landmarks."""
+    return check_leg_landmark_visibility(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        min_visibility=min_visibility,
+        indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
+    )
+
+
+def check_left_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.35):
+    """Validate visibility and 3D geometry of left-leg landmarks."""
+    return check_leg_landmark_visibility(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        min_visibility=min_visibility,
+        indices=(LEFT_HIP, LEFT_KNEE, LEFT_ANKLE),
+    )
+
+
+def check_bilateral_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.35):
+    """Return (valid_right_leg, valid_left_leg) independently for right and left legs."""
+    return (
+        check_right_leg_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
+        check_left_leg_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
     )
 
 
@@ -1151,6 +1623,159 @@ def compute_raw_left_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0):
         "left_elbow_joint": elbow_joint,
         "left_wrist_roll_joint": 0.0,
     }
+
+
+# ===================== LEG ANGLE COMPUTATION =====================
+def compute_raw_leg_angles(landmarks, side="right", waist_yaw=0.0):
+    """
+    Compute uncalibrated G1 leg joint angles from 3D MediaPipe landmarks.
+
+    Kinematics match assets/g1_23dof.xml:
+    For RIGHT leg (mirrored webcam: landmarks 23, 25, 27):
+      - right_hip_pitch_joint (axis +Y): 0 = leg down (-Z), negative = raise forward (+X).
+      - right_hip_roll_joint  (axis +X): 0 = leg down (-Z), NEGATIVE = abduct right (-Y), range [-2.967, +0.524].
+      - right_hip_yaw_joint   (axis +Z): fixed to 0.0 (unobservable, keep neutral).
+      - right_knee_joint      (axis +Y): 0 = straight, positive = flexion (bent).
+      - right_ankle_pitch_joint (axis +Y): fixed to 0.0 (neutral).
+      - right_ankle_roll_joint  (axis +X): fixed to 0.0 (neutral).
+
+    For LEFT leg (mirrored webcam: landmarks 24, 26, 28):
+      - left_hip_pitch_joint (axis +Y): 0 = leg down (-Z), negative = raise forward (+X).
+      - left_hip_roll_joint  (axis +X): 0 = leg down (-Z), POSITIVE = abduct left (+Y), range [-0.524, +2.967].
+      - left_hip_yaw_joint   (axis +Z): fixed to 0.0 (unobservable, keep neutral).
+      - left_knee_joint      (axis +Y): 0 = straight, positive = flexion (bent).
+      - left_ankle_pitch_joint (axis +Y): fixed to 0.0 (neutral).
+      - left_ankle_roll_joint  (axis +X): fixed to 0.0 (neutral).
+
+    Args:
+        landmarks: MediaPipe world landmarks
+        side: "right" or "left"
+        waist_yaw: Torso yaw angle (radians) to compensate for (+left / CCW from above).
+    """
+    if side == "right":
+        hip_idx, knee_idx, ankle_idx = RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE
+        hip_pitch_name = "right_hip_pitch_joint"
+        hip_roll_name = "right_hip_roll_joint"
+        hip_yaw_name = "right_hip_yaw_joint"
+        knee_name = "right_knee_joint"
+        ankle_pitch_name = "right_ankle_pitch_joint"
+        ankle_roll_name = "right_ankle_roll_joint"
+        vectors_valid = are_leg_vectors_valid
+    else:
+        hip_idx, knee_idx, ankle_idx = LEFT_HIP, LEFT_KNEE, LEFT_ANKLE
+        hip_pitch_name = "left_hip_pitch_joint"
+        hip_roll_name = "left_hip_roll_joint"
+        hip_yaw_name = "left_hip_yaw_joint"
+        knee_name = "left_knee_joint"
+        ankle_pitch_name = "left_ankle_pitch_joint"
+        ankle_roll_name = "left_ankle_roll_joint"
+        vectors_valid = are_left_leg_vectors_valid
+
+    if not vectors_valid(landmarks):
+        return {
+            hip_pitch_name: LEG_NEUTRAL_HIP_PITCH,
+            hip_roll_name: LEG_NEUTRAL_HIP_ROLL,
+            hip_yaw_name: LEG_NEUTRAL_HIP_YAW,
+            knee_name: LEG_NEUTRAL_KNEE,
+            ankle_pitch_name: LEG_NEUTRAL_ANKLE_PITCH,
+            ankle_roll_name: LEG_NEUTRAL_ANKLE_ROLL,
+        }
+
+    hip = compensate_torso_yaw(get_landmark_3d(landmarks, hip_idx), waist_yaw)
+    knee = compensate_torso_yaw(get_landmark_3d(landmarks, knee_idx), waist_yaw)
+    ankle = compensate_torso_yaw(get_landmark_3d(landmarks, ankle_idx), waist_yaw)
+
+    # Thigh vector (hip -> knee) in robot coordinates
+    thigh_robot = mp_to_robot_vector(knee - hip)
+    thigh_norm = float(np.linalg.norm(thigh_robot))
+    if thigh_norm < MIN_VECTOR_NORM:
+        return {
+            hip_pitch_name: LEG_NEUTRAL_HIP_PITCH,
+            hip_roll_name: LEG_NEUTRAL_HIP_ROLL,
+            hip_yaw_name: LEG_NEUTRAL_HIP_YAW,
+            knee_name: LEG_NEUTRAL_KNEE,
+            ankle_pitch_name: LEG_NEUTRAL_ANKLE_PITCH,
+            ankle_roll_name: LEG_NEUTRAL_ANKLE_ROLL,
+        }
+
+    u_thigh = thigh_robot / thigh_norm
+    ux, uy, uz = float(u_thigh[0]), float(u_thigh[1]), float(u_thigh[2])
+    r_xz = float(np.hypot(ux, uz))
+
+    # Hip roll: right-hand rule around +X_robot rotates downward leg (-Z) toward left (+Y_robot).
+    # Therefore +uy (+Y_robot, left) -> positive roll (abduct left), -uy (-Y_robot, right) -> negative roll (abduct right),
+    # matching both left_hip_roll_joint [-0.52, +2.97] and right_hip_roll_joint [-2.97, +0.52] in XML.
+    hip_roll = float(np.arctan2(uy, r_xz))
+
+    # Hip pitch: angle from vertical (-Z) toward forward (+X)
+    # Negative pitch = leg raised forward
+    if r_xz < MIN_VECTOR_NORM:
+        hip_pitch = 0.0
+    else:
+        hip_pitch = float(np.arctan2(-ux, -uz))
+
+    # Clamp to conservative tracking limits
+    hip_pitch = float(np.clip(hip_pitch, -LEG_HIP_PITCH_LIMIT, LEG_HIP_PITCH_LIMIT))
+    hip_roll = float(np.clip(hip_roll, -LEG_HIP_ROLL_LIMIT, LEG_HIP_ROLL_LIMIT))
+
+    # Knee flexion: interior angle at knee between thigh and shank
+    # Straight leg = pi (180 deg) -> knee joint = 0.0
+    # Bent knee = smaller angle -> positive knee joint
+    shank_robot = mp_to_robot_vector(ankle - knee)
+    shank_norm = float(np.linalg.norm(shank_robot))
+    if shank_norm < MIN_VECTOR_NORM:
+        knee_joint = 0.0
+    else:
+        u_shank = shank_robot / shank_norm
+        # Interior angle between -thigh and shank (both pointing away from knee)
+        cos_angle = float(np.clip(np.dot(-u_thigh, u_shank), -1.0, 1.0))
+        knee_interior = float(np.arccos(cos_angle))
+        # Map: straight (pi) -> 0.0, bent (pi/2) -> ~1.57
+        knee_joint = float(np.pi - knee_interior)
+        knee_joint = float(np.clip(knee_joint, 0.0, LEG_KNEE_LIMIT))
+
+    # Hip yaw, ankle pitch, ankle roll kept at neutral for now
+    return {
+        hip_pitch_name: hip_pitch,
+        hip_roll_name: hip_roll,
+        hip_yaw_name: LEG_NEUTRAL_HIP_YAW,
+        knee_name: knee_joint,
+        ankle_pitch_name: LEG_NEUTRAL_ANKLE_PITCH,
+        ankle_roll_name: LEG_NEUTRAL_ANKLE_ROLL,
+    }
+
+
+def apply_leg_calibration_and_limits(raw_leg_angles, joint_ranges, neutral_offsets=None):
+    """Apply calibration offsets and clip leg joint targets to MJCF ranges.
+
+    Supports right-leg-only, left-leg-only, or bilateral raw_leg_angles inputs.
+    Hip yaw, ankle pitch, ankle roll are forced to 0.0 (neutral).
+    """
+    offsets = neutral_offsets if neutral_offsets is not None else {}
+    targets = {}
+
+    for leg_joints in (RIGHT_LEG_JOINTS, LEFT_LEG_JOINTS):
+        if not any(name in raw_leg_angles for name in leg_joints):
+            continue
+        for name in leg_joints:
+            if name in (leg_joints[2], leg_joints[4], leg_joints[5]):  # hip_yaw, ankle_pitch, ankle_roll
+                targets[name] = 0.0
+                continue
+            if name not in raw_leg_angles:
+                continue
+            calibrated = float(raw_leg_angles[name]) - float(offsets.get(name, 0.0))
+            low, high = joint_ranges[name]
+            targets[name] = float(np.clip(calibrated, low, high))
+
+    return targets
+
+
+def map_legs_to_joints(landmarks, joint_ranges, neutral_offsets=None, waist_yaw=0.0):
+    """Map 3D MediaPipe landmarks to calibrated, joint-limit-clamped G1 leg targets (both legs)."""
+    raw_right = compute_raw_leg_angles(landmarks, side="right", waist_yaw=waist_yaw)
+    raw_left = compute_raw_leg_angles(landmarks, side="left", waist_yaw=waist_yaw)
+    raw_angles = {**raw_right, **raw_left}
+    return apply_leg_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=neutral_offsets)
 
 
 def apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=None):
