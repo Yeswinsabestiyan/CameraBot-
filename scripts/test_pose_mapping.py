@@ -2710,6 +2710,257 @@ def test_leg_csv_recording_and_replay(controller):
     print("  PASS: Leg CSV recording and headless MuJoCo replay verified")
 
 
+def test_one_euro_stationary_and_responsiveness():
+    """Accuracy Test 1: One Euro filter suppresses stationary jitter while staying responsive to fast movement."""
+    print("\n=== ACCURACY - Test 1: ONE EURO FILTER STATIONARY STABILITY & RESPONSIVENESS ===")
+    from g1_common import OneEuroFilter
+
+    dt = 1.0 / 30.0
+    filt = OneEuroFilter(min_cutoff=1.0, beta=1.5, d_cutoff=1.0)
+    fixed_low = OneEuroFilter(min_cutoff=1.0, beta=0.0, d_cutoff=1.0)
+
+    # 1. Stationary jitter (±0.05 rad alternating oscillation around 0.0)
+    raw_jitter = [0.05 * np.sin(2.0 * np.pi * 6.0 * (i * dt)) for i in range(60)]
+    out_jitter = [filt.filter(v, timestamp=i * dt) for i, v in enumerate(raw_jitter)]
+    out_steady = np.array(out_jitter[15:])
+    assert np.std(out_steady) < 0.35 * np.std(raw_jitter[15:]), (
+        f"Stationary jitter not suppressed enough: std={np.std(out_steady):.4f} vs raw={np.std(raw_jitter[15:]):.4f}"
+    )
+
+    # NaN safety during stationary phase
+    last_good = out_jitter[-1]
+    assert abs(filt.filter(float("nan"), timestamp=60 * dt) - last_good) < 1e-12
+
+    # 2. Fast step movement (0.0 -> -1.5 rad): beta > 0 must track faster than fixed beta=0 low-pass
+    filt.reset(value=0.0, timestamp=0.0)
+    fixed_low.reset(value=0.0, timestamp=0.0)
+    for step_idx in range(1, 13):  # ~0.40s
+        t = step_idx * dt
+        v_adapt = filt.filter(-1.5, timestamp=t)
+        v_fixed = fixed_low.filter(-1.5, timestamp=t)
+    assert v_adapt < v_fixed - 0.15, f"Adaptive beta did not beat fixed cutoff: adapt={v_adapt:.3f}, fixed={v_fixed:.3f}"
+    assert abs(v_adapt - (-1.5)) < 0.10, f"Fast step did not converge quickly enough: {v_adapt:.3f}"
+
+    # 3. Reset clears state cleanly
+    filt.reset()
+    assert abs(filt.filter(0.75, timestamp=5.0) - 0.75) < 1e-12
+    print(f"  PASS: Stationary std={np.std(out_steady):.4f} vs raw={np.std(raw_jitter[15:]):.4f}; fast step={v_adapt:.3f} (fixed={v_fixed:.3f})")
+
+
+def test_bilateral_one_euro_arm_and_landmark_filtering(controller):
+    """Accuracy Test 2: Separate landmark & joint One Euro filters per arm with independent freeze/resume."""
+    print("\n=== ACCURACY - Test 2: INDEPENDENT BILATERAL ONE EURO FILTERING ===")
+    from g1_common import RIGHT_ARM_JOINTS, LEFT_ARM_JOINTS
+    from pose_to_mujoco import BilateralPoseTracker
+
+    tracker = BilateralPoseTracker(controller.joint_ranges)
+    # Confirm distinct per-joint and per-landmark filter instances
+    r_filt_ids = {id(f) for f in tracker.right.joint_filters.values()}
+    l_filt_ids = {id(f) for f in tracker.left.joint_filters.values()}
+    assert r_filt_ids.isdisjoint(l_filt_ids)
+    assert len(r_filt_ids) == 3 and len(l_filt_ids) == 3
+
+    dt = 1.0 / 30.0
+    r_pitches = []
+    # Right arm stationary with ±0.015 m tremor; Left arm raises smoothly from hang (0) toward forward (-pi/2)
+    for i in range(45):
+        t = 1.0 + i * dt
+        tremor = 0.015 * np.sin(2.0 * np.pi * 8.0 * (i * dt))
+        frac = min(1.0, i / 30.0)
+        l_angle = frac * (np.pi / 2.0)
+        l_elbow = (-0.2, 0.28 * np.cos(l_angle), -0.28 * np.sin(l_angle))
+        l_wrist = (-0.2, 0.54 * np.cos(l_angle), -0.54 * np.sin(l_angle))
+        lms = make_bilateral_world_landmarks(
+            (0.2, 0.0, 0.0), (0.2, 0.28, tremor), (0.2, 0.54, -tremor),
+            (-0.2, 0.0, 0.0), l_elbow, l_wrist,
+            visibility=0.95,
+        )
+        tracker.process_frame(lms, True, True, t)
+        if i >= 20:
+            r_pitches.append(tracker.right.smoothed["right_shoulder_pitch_joint"])
+
+    assert np.std(r_pitches) < 0.025, f"Stationary right arm jitter too high: std={np.std(r_pitches):.4f}"
+    assert tracker.left.smoothed["left_shoulder_pitch_joint"] < -1.15, "Left arm failed to track raise smoothly"
+
+    # Hide ONLY right arm -> right freezes, left keeps tracking independently
+    frozen_r = dict(tracker.right.smoothed)
+    pose_hang_l = make_bilateral_world_landmarks(
+        (0.2, 0.0, 0.0), (0.2, 0.28, -0.28), (0.2, 0.54, -0.54),
+        (-0.2, 0.0, 0.0), (-0.2, 0.28, 0.0), (-0.2, 0.54, 0.0),
+        visibility=0.95,
+    )
+    for k in range(25):
+        t = 2.6 + k * dt
+        tracker.process_frame(pose_hang_l, False, True, t)
+    assert tracker.right.smoothed == frozen_r
+    assert abs(tracker.left.smoothed["left_shoulder_pitch_joint"]) < 0.20
+
+    # Reappear right arm at new angle -> smooth ramp start (no discontinuous jump)
+    lms_reappear = make_bilateral_world_landmarks(
+        (0.2, 0.0, 0.0), (0.2, 0.0, -0.28), (0.2, 0.0, -0.54),
+        (-0.2, 0.0, 0.0), (-0.2, 0.28, 0.0), (-0.2, 0.54, 0.0),
+        visibility=0.95,
+    )
+    tracker.process_frame(lms_reappear, True, True, 3.5)
+    jump = abs(tracker.right.smoothed["right_shoulder_pitch_joint"] - frozen_r["right_shoulder_pitch_joint"])
+    assert jump < 0.05, f"Reappearing arm jumped by {jump:.4f} rad"
+    print(f"  PASS: Stationary right std={np.std(r_pitches):.4f} rad, left raised/lowered independently, resume jump={jump:.4f} rad")
+
+
+def test_pose_model_selection_and_loading():
+    """Accuracy Test 3: Configurable Pose model selection (default full) and MediaPipe PoseLandmarker load."""
+    print("\n=== ACCURACY - Test 3: POSE MODEL SELECTION & MEDIAPIPE FULL COMPATIBILITY ===")
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+    from g1_common import (
+        DEFAULT_POSE_MODEL_VARIANT,
+        MEDIAPIPE_MODEL_PATH,
+        POSE_LANDMARKER_MODELS,
+        ensure_pose_landmarker_model,
+        get_pose_model_config,
+    )
+
+    assert DEFAULT_POSE_MODEL_VARIANT == "full", f"Expected default full model, got {DEFAULT_POSE_MODEL_VARIANT}"
+    assert os.path.basename(MEDIAPIPE_MODEL_PATH) == "pose_landmarker_full.task"
+    assert set(POSE_LANDMARKER_MODELS.keys()) == {"lite", "full", "heavy"}
+
+    var_lite, path_lite, url_lite = get_pose_model_config("lite")
+    assert var_lite == "lite" and path_lite.endswith("pose_landmarker_lite.task") and "lite" in url_lite
+    var_full, path_full, url_full = get_pose_model_config("full")
+    assert var_full == "full" and path_full.endswith("pose_landmarker_full.task") and "full" in url_full
+
+    prev_env = os.environ.get("CAMERABOT_POSE_MODEL")
+    try:
+        os.environ["CAMERABOT_POSE_MODEL"] = "lite"
+        v_env, _, _ = get_pose_model_config(None)
+        assert v_env == "lite"
+    finally:
+        if prev_env is None:
+            os.environ.pop("CAMERABOT_POSE_MODEL", None)
+        else:
+            os.environ["CAMERABOT_POSE_MODEL"] = prev_env
+
+    try:
+        get_pose_model_config("invalid_variant")
+        assert False, "Invalid pose model variant should raise ValueError"
+    except ValueError:
+        pass
+
+    # Verify full model loads with exact PoseLandmarker VIDEO options used in pose_to_mujoco.py
+    model_path = ensure_pose_landmarker_model(model_variant="full")
+    assert os.path.exists(model_path) and os.path.getsize(model_path) > 0
+    options = vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=model_path),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_pose_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+        output_segmentation_masks=False,
+    )
+    detector = vision.PoseLandmarker.create_from_options(options)
+    detector.close()
+    print(f"  PASS: Default model='{DEFAULT_POSE_MODEL_VARIANT}', lite/full/heavy configurable, Full PoseLandmarker created cleanly")
+
+
+def test_hand_every_second_frame_with_stale_expiry():
+    """Accuracy Test 4: AdaptiveHandDetector + HandTracker preserves valid cache on skipped frames and expires stale hands."""
+    print("\n=== ACCURACY - Test 4: HAND EVERY-SECOND-FRAME & STALE EXPIRY INTEGRATION ===")
+    from g1_common import RIGHT_GRIPPER_JOINTS, GRIPPER_CLOSED_POS
+    from pose_to_mujoco import AdaptiveHandDetector, HandTracker
+
+    sched = AdaptiveHandDetector(fps_low_threshold=25.0, fps_high_threshold=28.0, low_fps_frames=5, max_cache_age_sec=0.25)
+    ht = HandTracker("Right", 0.1, 0.9)
+    fist_lms = make_hand_landmarks(open_hand=False)
+
+    # Trigger <25 FPS -> every 2nd frame mode
+    for _ in range(5):
+        sched.observe_fps(17.0)
+    assert sched.every_second_frame is True
+
+    t = 1.0
+    for idx in range(60):
+        t += 0.033
+        if sched.should_run_detection(idx):
+            sched.update_cache(t, fist_lms, None)
+            ht.update(fist_lms, (0.2, 0.3, -0.2), t, process_this_frame=True)
+        else:
+            r_cached, _, r_det, _ = sched.get_cached(t)
+            assert r_det is True and r_cached is fist_lms
+            ht.update(r_cached, (0.2, 0.3, -0.2), t, process_this_frame=False)
+
+    pos_before_expiry = ht.get_gripper_targets(RIGHT_GRIPPER_JOINTS)["right_dex1_finger_joint_1"]
+    assert pos_before_expiry < -0.005, f"Expected fist closing toward {GRIPPER_CLOSED_POS}, got {pos_before_expiry}"
+    assert ht.tracking_active is True
+
+    # Stop updating cache for >0.25s and >0.5s -> stale landmarks expire and HandTracker holds position as LOST
+    t_stale = t + 0.30
+    r_cached, _, r_det, _ = sched.get_cached(t_stale)
+    assert r_cached is None and r_det is False
+    ht.update(None, None, t + 0.60, process_this_frame=True)
+    assert ht.tracking_active is False
+    assert abs(ht.get_gripper_targets(RIGHT_GRIPPER_JOINTS)["right_dex1_finger_joint_1"] - pos_before_expiry) < 1e-9
+    print("  PASS: Skipped-frame cache reuse, stale expiry (>0.25s), and hold-on-loss integrated cleanly")
+
+
+def test_calibration_and_recalibration(controller):
+    """Accuracy Test 5: Recalibration updates neutral_pose.json without restart and preserves hand_calibration.json."""
+    print("\n=== ACCURACY - Test 5: CALIBRATION & RECALIBRATION WITHOUT RESTART ===")
+    from g1_common import (
+        G1_NEUTRAL_RIGHT_ELBOW,
+        compute_calibration_offsets,
+        load_calibration,
+        load_hand_calibration,
+        save_calibration,
+        save_hand_calibration,
+    )
+    from pose_to_mujoco import BilateralPoseTracker
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        arm_file = os.path.join(tmpdir, "neutral_pose.json")
+        hand_file = os.path.join(tmpdir, "hand_calibration.json")
+        custom_hand = {"right_open": 0.18, "right_fist": 0.82, "left_open": 0.19, "left_fist": 0.81}
+        assert save_hand_calibration(custom_hand, hand_file)
+
+        tracker = BilateralPoseTracker(controller.joint_ranges)
+        # First neutral posture (slightly forward/out)
+        pose1 = make_bilateral_world_landmarks(
+            (0.2, 0.0, 0.0), (0.22, 0.27, -0.06), (0.24, 0.52, -0.10),
+            (-0.2, 0.0, 0.0), (-0.22, 0.27, -0.06), (-0.24, 0.52, -0.10),
+            visibility=0.95,
+        )
+        offsets1 = compute_calibration_offsets(pose1)
+        assert save_calibration(offsets1, arm_file)
+        tracker.reset_for_calibration()
+
+        for k in range(15):
+            tracker.process_frame(pose1, True, True, 1.1 + k * 0.03, neutral_offsets=offsets1)
+        assert abs(tracker.right.smoothed["right_shoulder_pitch_joint"]) < 0.02
+        assert abs(tracker.right.smoothed["right_elbow_joint"] - G1_NEUTRAL_RIGHT_ELBOW) < 0.02
+
+        # Recalibrate to a DIFFERENT posture without restarting tracker
+        pose2 = make_bilateral_world_landmarks(
+            (0.2, 0.0, 0.0), (0.26, 0.26, -0.12), (0.30, 0.50, -0.20),
+            (-0.2, 0.0, 0.0), (-0.26, 0.26, -0.12), (-0.30, 0.50, -0.20),
+            visibility=0.95,
+        )
+        offsets2 = compute_calibration_offsets(pose2)
+        assert abs(offsets2["right_shoulder_pitch_joint"] - offsets1["right_shoulder_pitch_joint"]) > 0.1
+        assert save_calibration(offsets2, arm_file)
+        tracker.reset_for_calibration()
+
+        reloaded = load_calibration(arm_file)
+        for k in range(15):
+            tracker.process_frame(pose2, True, True, 2.1 + k * 0.03, neutral_offsets=reloaded)
+        assert abs(tracker.right.smoothed["right_shoulder_pitch_joint"]) < 0.02
+        assert abs(tracker.left.smoothed["left_shoulder_pitch_joint"]) < 0.02
+
+        # Separate hand calibration remains untouched
+        loaded_hand = load_hand_calibration(hand_file)
+        assert loaded_hand == custom_hand
+    print("  PASS: Calibration + recalibration zero neutral posture without restart and keep hand calibration separate")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -2760,7 +3011,13 @@ def main():
     test_leg_gating_desk_user_and_return_to_standing(controller)
     test_leg_mujoco_actuation_no_pelvis_lock(controller)
     test_leg_csv_recording_and_replay(controller)
-    print("\n=== ALL PART 1, STAGE 2, STAGE 3 & STAGE 4.1 AUTOMATED VALIDATIONS PASSED ===")
+    # Tracking Accuracy Improvements (Pose Full, One Euro Filter, Adaptive Hand, Recalibration)
+    test_one_euro_stationary_and_responsiveness()
+    test_bilateral_one_euro_arm_and_landmark_filtering(controller)
+    test_pose_model_selection_and_loading()
+    test_hand_every_second_frame_with_stale_expiry()
+    test_calibration_and_recalibration(controller)
+    print("\n=== ALL PART 1, STAGE 2, STAGE 3, STAGE 4.1 & ACCURACY AUTOMATED VALIDATIONS PASSED ===")
 
 
 if __name__ == "__main__":

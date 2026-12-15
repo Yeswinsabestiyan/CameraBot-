@@ -96,6 +96,16 @@ from g1_common import (  # noqa: E402
     BilateralLegTracker,
     compute_waist_yaw_from_landmarks,
     WAIST_YAW_JOINT,
+    DEFAULT_POSE_MODEL_VARIANT,
+    get_pose_model_config,
+    OneEuroFilter,
+    LandmarkOneEuroFilter,
+    LANDMARK_ONE_EURO_MIN_CUTOFF,
+    LANDMARK_ONE_EURO_BETA,
+    LANDMARK_ONE_EURO_D_CUTOFF,
+    ARM_ONE_EURO_MIN_CUTOFF,
+    ARM_ONE_EURO_BETA,
+    ARM_ONE_EURO_D_CUTOFF,
 )
 
 CALIBRATION_TIMEOUT_SEC = 5.0
@@ -890,7 +900,7 @@ class AdaptiveHandDetector:
         self,
         fps_low_threshold=HAND_FPS_LOW_THRESHOLD,
         fps_high_threshold=HAND_FPS_HIGH_THRESHOLD,
-        low_fps_frames=10,
+        low_fps_frames=5,
         high_fps_frames=30,
         max_cache_age_sec=MAX_HAND_CACHE_AGE_SEC,
     ):
@@ -971,9 +981,17 @@ class AdaptiveHandDetector:
 
 
 class ArmTracker:
-    """Independent per-arm tracking state, freeze-on-loss, smooth resume ramp, and EMA smoothing."""
+    """Independent per-arm tracking state, freeze-on-loss, smooth resume ramp, and per-joint One Euro filtering."""
 
-    def __init__(self, label, arm_joints, default_hanging):
+    def __init__(
+        self,
+        label,
+        arm_joints,
+        default_hanging,
+        min_cutoff=ARM_ONE_EURO_MIN_CUTOFF,
+        beta=ARM_ONE_EURO_BETA,
+        d_cutoff=ARM_ONE_EURO_D_CUTOFF,
+    ):
         self.label = label
         self.arm_joints = list(arm_joints)
         self.default_hanging = dict(default_hanging)
@@ -982,6 +1000,14 @@ class ArmTracker:
             f"{label.lower()}_shoulder_yaw_joint",
             f"{label.lower()}_wrist_roll_joint",
         )
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.joint_filters = {
+            name: OneEuroFilter(self.min_cutoff, self.beta, self.d_cutoff)
+            for name in self.arm_joints
+            if name not in self.unobservable
+        }
         self.smoothed = dict(default_hanging)
         self.prev_pitch = None
         self.last_raw = None
@@ -999,22 +1025,30 @@ class ArmTracker:
             if self.was_tracking_lost:
                 self.was_tracking_lost = False
                 self.resume_counter = 0
+                for name, filt in self.joint_filters.items():
+                    filt.reset(value=self.smoothed[name])
                 print(f"\n[TRACKING] {self.label} arm resumed smoothly.")
             self.tracking_active = True
 
             if self.resume_counter < RESUME_RAMP_FRAMES:
                 self.resume_counter += 1
-                eff_alpha = BASE_SMOOTHING_ALPHA * (self.resume_counter / RESUME_RAMP_FRAMES)
+                ramp = self.resume_counter / RESUME_RAMP_FRAMES
+                beta_ramp = (self.resume_counter - 1) / max(1, RESUME_RAMP_FRAMES - 1)
+                eff_min_cutoff = self.min_cutoff * max(0.05, ramp * ramp)
+                eff_beta = self.beta * (beta_ramp * beta_ramp)
             else:
-                eff_alpha = BASE_SMOOTHING_ALPHA
+                eff_min_cutoff = self.min_cutoff
+                eff_beta = self.beta
 
             for name in self.arm_joints:
                 if name in self.unobservable:
                     self.smoothed[name] = 0.0
                 else:
-                    self.smoothed[name] = (
-                        eff_alpha * mapped_targets[name]
-                        + (1.0 - eff_alpha) * self.smoothed[name]
+                    self.smoothed[name] = self.joint_filters[name].filter(
+                        mapped_targets[name],
+                        timestamp=now,
+                        min_cutoff=eff_min_cutoff,
+                        beta=eff_beta,
                     )
         else:
             if self.tracking_active:
@@ -1033,15 +1067,69 @@ class ArmTracker:
     def reset(self):
         self.smoothed = dict(self.default_hanging)
         self.prev_pitch = 0.0
+        for name, filt in self.joint_filters.items():
+            filt.reset(value=self.smoothed[name])
 
 
 class BilateralPoseTracker:
-    """Coordinates independent right- and left-arm pose tracking via map_pose_to_joints()."""
+    """Coordinates independent right- and left-arm landmark + joint One Euro tracking via map_pose_to_joints()."""
 
-    def __init__(self, joint_ranges):
+    def __init__(
+        self,
+        joint_ranges,
+        landmark_min_cutoff=LANDMARK_ONE_EURO_MIN_CUTOFF,
+        landmark_beta=LANDMARK_ONE_EURO_BETA,
+        landmark_d_cutoff=LANDMARK_ONE_EURO_D_CUTOFF,
+        arm_min_cutoff=ARM_ONE_EURO_MIN_CUTOFF,
+        arm_beta=ARM_ONE_EURO_BETA,
+        arm_d_cutoff=ARM_ONE_EURO_D_CUTOFF,
+    ):
         self.joint_ranges = joint_ranges
-        self.right = ArmTracker("Right", RIGHT_ARM_JOINTS, DEFAULT_RIGHT_ARM_HANGING)
-        self.left = ArmTracker("Left", LEFT_ARM_JOINTS, DEFAULT_LEFT_ARM_HANGING)
+        self.right = ArmTracker(
+            "Right",
+            RIGHT_ARM_JOINTS,
+            DEFAULT_RIGHT_ARM_HANGING,
+            min_cutoff=arm_min_cutoff,
+            beta=arm_beta,
+            d_cutoff=arm_d_cutoff,
+        )
+        self.left = ArmTracker(
+            "Left",
+            LEFT_ARM_JOINTS,
+            DEFAULT_LEFT_ARM_HANGING,
+            min_cutoff=arm_min_cutoff,
+            beta=arm_beta,
+            d_cutoff=arm_d_cutoff,
+        )
+        self.right_landmark_filter = LandmarkOneEuroFilter(
+            (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
+            min_cutoff=landmark_min_cutoff,
+            beta=landmark_beta,
+            d_cutoff=landmark_d_cutoff,
+        )
+        self.left_landmark_filter = LandmarkOneEuroFilter(
+            (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST),
+            min_cutoff=landmark_min_cutoff,
+            beta=landmark_beta,
+            d_cutoff=landmark_d_cutoff,
+        )
+        self.last_filtered_landmarks = None
+
+    def filter_world_landmarks(self, world_landmarks, valid_right, valid_left, now):
+        """Filter right/left arm landmarks independently with separate One Euro filters."""
+        if world_landmarks is None:
+            return None
+        filtered = world_landmarks
+        if valid_right:
+            if self.right.was_tracking_lost:
+                self.right_landmark_filter.reset()
+            filtered = self.right_landmark_filter.filter_landmarks(filtered, now)
+        if valid_left:
+            if self.left.was_tracking_lost:
+                self.left_landmark_filter.reset()
+            filtered = self.left_landmark_filter.filter_landmarks(filtered, now)
+        self.last_filtered_landmarks = filtered
+        return filtered
 
     def process_frame(self, world_landmarks, valid_right, valid_left, now, neutral_offsets=None, waist_yaw=0.0):
         has_right = bool(valid_right and world_landmarks is not None)
@@ -1051,8 +1139,9 @@ class BilateralPoseTracker:
         raw_right = None
         raw_left = None
         if has_right or has_left:
+            filtered_landmarks = self.filter_world_landmarks(world_landmarks, has_right, has_left, now)
             mapped = map_pose_to_joints(
-                world_landmarks,
+                filtered_landmarks,
                 self.joint_ranges,
                 neutral_offsets=neutral_offsets,
                 prev_pitch=self.right.prev_pitch,
@@ -1060,9 +1149,13 @@ class BilateralPoseTracker:
                 waist_yaw=waist_yaw,
             )
             if has_right:
-                raw_right = compute_raw_arm_angles(world_landmarks, prev_pitch=self.right.prev_pitch, waist_yaw=waist_yaw)
+                raw_right = compute_raw_arm_angles(
+                    filtered_landmarks, prev_pitch=self.right.prev_pitch, waist_yaw=waist_yaw
+                )
             if has_left:
-                raw_left = compute_raw_left_arm_angles(world_landmarks, prev_pitch=self.left.prev_pitch, waist_yaw=waist_yaw)
+                raw_left = compute_raw_left_arm_angles(
+                    filtered_landmarks, prev_pitch=self.left.prev_pitch, waist_yaw=waist_yaw
+                )
 
         self.right.update(has_right, mapped, raw_right, now)
         self.left.update(has_left, mapped, raw_left, now)
@@ -1075,6 +1168,9 @@ class BilateralPoseTracker:
     def reset_for_calibration(self):
         self.right.reset()
         self.left.reset()
+        self.right_landmark_filter.reset()
+        self.left_landmark_filter.reset()
+        self.last_filtered_landmarks = None
 
 
 def _get_landmark_visibilities(landmarks, indices):
@@ -1108,7 +1204,8 @@ def _draw_arm_overlay(display_frame, image_landmarks, indices, valid, active_col
             cv2.circle(display_frame, pt, 8, color, -1)
 
 
-def main(record_on_start=False):
+def main(record_on_start=False, pose_model=None):
+    pose_variant, _, _ = get_pose_model_config(pose_model)
     controller = G1RobotController()
     tracker = BilateralPoseTracker(controller.joint_ranges)
     leg_tracker = BilateralLegTracker(controller.joint_ranges)
@@ -1220,7 +1317,7 @@ def main(record_on_start=False):
             cap.set(cv2.CAP_PROP_FPS, 30)
 
             # Initialize PoseLandmarker
-            mp_model_path = ensure_pose_landmarker_model()
+            mp_model_path = ensure_pose_landmarker_model(model_variant=pose_variant)
             base_options = mp_python.BaseOptions(model_asset_path=mp_model_path)
             pose_options = vision.PoseLandmarkerOptions(
                 base_options=base_options,
@@ -1274,7 +1371,7 @@ def main(record_on_start=False):
 
                 # Detect pose (every frame, unchanged)
                 pose_result = pose_detector.detect_for_video(mp_image, ts_ms)
-                display_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
+                display_frame = frame
 
                 image_landmarks = pose_result.pose_landmarks[0] if pose_result.pose_landmarks else None
                 world_landmarks = (
@@ -1508,6 +1605,8 @@ def main(record_on_start=False):
                 hand_every_2nd = hand_scheduler.observe_fps(fps)
 
                 with hud_lock:
+                    hud_state["fps"] = fps
+                    hud_state["hand_every_2nd"] = hand_every_2nd
                     is_cal = hud_state["calibrating"]
                     is_rec = hud_state["recording"]
                     r_pitch = hud_state["r_pitch_deg"]
@@ -1559,8 +1658,13 @@ def main(record_on_start=False):
                     r_leg_tracking_valid = hud_state.get("r_leg_tracking_valid", False)
                     l_leg_tracking_valid = hud_state.get("l_leg_tracking_valid", False)
                     is_leg_cal = hud_state.get("leg_calibrating", False)
-                    # Waist & leg calibration HUD timeouts (already holding hud_lock)
+                    # Waist, arm & leg calibration HUD timeouts (already holding hud_lock)
                     now_viz = time.perf_counter()
+                    arm_cal_hud = hud_state.get("arm_cal_hud", "")
+                    arm_cal_until = hud_state.get("arm_cal_until", 0.0)
+                    if arm_cal_hud and now_viz > arm_cal_until:
+                        arm_cal_hud = ""
+                        hud_state["arm_cal_hud"] = ""
                     waist_cal_hud = hud_state.get("waist_cal_hud", "")
                     waist_cal_until = hud_state.get("waist_cal_until", 0.0)
                     if waist_cal_hud and now_viz > waist_cal_until:
@@ -1718,6 +1822,17 @@ def main(record_on_start=False):
                         (0, 255, 255),
                         2,
                     )
+                elif arm_cal_hud:
+                    arm_cal_color = (0, 255, 0) if "SAVED" in arm_cal_hud else (0, 0, 255)
+                    cv2.putText(
+                        display_frame,
+                        arm_cal_hud,
+                        (10, cal_hud_y),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        arm_cal_color,
+                        2,
+                    )
 
                 if hand_cal_hud:
                     hud_color = (0, 255, 255) if "HAND CAL" in hand_cal_hud else (0, 255, 0)
@@ -1774,10 +1889,10 @@ def main(record_on_start=False):
                 hand_mode_tag = "1/2 frames" if hand_every_2nd else "1/1 frames"
                 cv2.putText(
                     display_frame,
-                    f"FPS: {fps:.1f} | Hand: {hand_mode_tag}",
+                    f"FPS: {fps:.1f} | Pose: {pose_variant} | Hand: {hand_mode_tag}",
                     (10, display_frame.shape[0] - 20),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
+                    0.65,
                     (255, 255, 255),
                     2,
                 )
@@ -1816,7 +1931,7 @@ def main(record_on_start=False):
         if key == 256:  # ESC
             running = False
             print("\nExiting...")
-        elif key == 67:  # C
+        elif key in (67, 99):  # C / c
             start_calibration()
         elif key == 82:  # R
             toggle_recording()
@@ -1829,7 +1944,7 @@ def main(record_on_start=False):
         elif key in (76, 108):  # L / l
             start_leg_calibration()
 
-    print("\n=== POSE-TO-MUJOCO CONTROL STARTED (PART 2 - BILATERAL) ===")
+    print(f"\n=== POSE-TO-MUJOCO CONTROL STARTED (PART 2 - BILATERAL | Pose: {pose_variant}) ===")
     print("Controls:")
     print("  - Move BOTH arms in front of the webcam")
     print("  - Press 'C' (in MuJoCo viewer or webcam window) to calibrate neutral pose for both arms")
@@ -1897,8 +2012,14 @@ def main(record_on_start=False):
                     neutral_offsets = compute_calibration_offsets(world_landmarks, waist_yaw=waist_yaw_target)
                     if save_calibration(neutral_offsets):
                         print("[CALIBRATION] Success! Natural arms-at-side pose calibrated (both arms).")
+                        with hud_lock:
+                            hud_state["arm_cal_hud"] = "ARM CAL SAVED: Neutral pose calibrated (R+L)"
+                            hud_state["arm_cal_until"] = now + 3.0
                     else:
                         print("[CALIBRATION] Failed to write calibration file.")
+                        with hud_lock:
+                            hud_state["arm_cal_hud"] = "ARM CAL FAILED: write error"
+                            hud_state["arm_cal_until"] = now + 3.0
                     tracker.reset_for_calibration()
                     calibration_requested = False
                     with hud_lock:
@@ -2084,6 +2205,8 @@ def main(record_on_start=False):
                 calibration_requested = False
                 with hud_lock:
                     hud_state["calibrating"] = False
+                    hud_state["arm_cal_hud"] = "ARM CAL TIMEOUT: Arms not clearly visible"
+                    hud_state["arm_cal_until"] = now + 3.0
                 print(
                     f"\n[CALIBRATION] Failed: both arms were not clearly visible within "
                     f"{CALIBRATION_TIMEOUT_SEC:.1f}s. Keeping previous calibration."
@@ -2195,17 +2318,16 @@ def main(record_on_start=False):
                 l_ctrl_hp = float(controller.data.ctrl[controller.actuator_ids["left_hip_pitch_joint"]])
                 l_ctrl_kn = float(controller.data.ctrl[controller.actuator_ids["left_knee_joint"]])
                 with hud_lock:
-                    rv = hud_state.get("r_leg_vis", (0.0, 0.0, 0.0))
-                    lv = hud_state.get("l_leg_vis", (0.0, 0.0, 0.0))
+                    live_fps = hud_state.get("fps", 0.0)
+                    h_tag = "1/2" if hud_state.get("hand_every_2nd", False) else "1/1"
+                    r_g_pct = hud_state.get("r_grip_pct", 0.0)
+                    l_g_pct = hud_state.get("l_grip_pct", 0.0)
                 print(
-                    f"\r[R:{r_tag:8s} L:{l_tag:8s} RL:{r_leg_tag:8s}({rv[0]:.2f}/{rv[1]:.2f}/{rv[2]:.2f}) "
-                    f"LL:{l_leg_tag:8s}({lv[0]:.2f}/{lv[1]:.2f}/{lv[2]:.2f}) H:{r_hand_tag}/{l_hand_tag} W:{waist_tag}:{waist_yaw_deg:+.1f}d] "
-                    f"RL raw=({leg_tracker.right.last_raw['right_hip_pitch_joint']:+.2f},{leg_tracker.right.last_raw['right_hip_roll_joint']:+.2f},{leg_tracker.right.last_raw['right_knee_joint']:+.2f}) "
-                    f"tgt=({right_leg_targets['right_hip_pitch_joint']:+.2f},{right_leg_targets['right_hip_roll_joint']:+.2f},{right_leg_targets['right_knee_joint']:+.2f}) "
-                    f"q=({r_act_hp:+.2f},{r_act_hr:+.2f},{r_act_kn:+.2f}) ctrl=({r_ctrl_hp:+.1f},{r_ctrl_kn:+.1f}) | "
-                    f"LL raw=({leg_tracker.left.last_raw['left_hip_pitch_joint']:+.2f},{leg_tracker.left.last_raw['left_hip_roll_joint']:+.2f},{leg_tracker.left.last_raw['left_knee_joint']:+.2f}) "
-                    f"tgt=({left_leg_targets['left_hip_pitch_joint']:+.2f},{left_leg_targets['left_hip_roll_joint']:+.2f},{left_leg_targets['left_knee_joint']:+.2f}) "
-                    f"q=({l_act_hp:+.2f},{l_act_hr:+.2f},{l_act_kn:+.2f}) ctrl=({l_ctrl_hp:+.1f},{l_ctrl_kn:+.1f})",
+                    f"\r[FPS:{live_fps:4.1f}({pose_variant}|H:{h_tag}) "
+                    f"R:{r_tag:8s}({tracker.right.smoothed['right_shoulder_pitch_joint']:+.2f},{tracker.right.smoothed['right_shoulder_roll_joint']:+.2f},{tracker.right.smoothed['right_elbow_joint']:+.2f}) "
+                    f"L:{l_tag:8s}({tracker.left.smoothed['left_shoulder_pitch_joint']:+.2f},{tracker.left.smoothed['left_shoulder_roll_joint']:+.2f},{tracker.left.smoothed['left_elbow_joint']:+.2f}) "
+                    f"H:{r_hand_tag}/{l_hand_tag}(G:{r_g_pct:3.0f}%/{l_g_pct:3.0f}%) "
+                    f"RL:{r_leg_tag} LL:{l_leg_tag} W:{waist_tag}:{waist_yaw_deg:+.1f}d]",
                     end="",
                     flush=True,
                 )
@@ -2223,5 +2345,11 @@ def main(record_on_start=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CameraBot Part 2: Webcam pose + hand tracking -> MuJoCo G1 (bilateral arms + Dex1 grippers)")
     parser.add_argument("--record", action="store_true", help="Start CSV session recording immediately")
+    parser.add_argument(
+        "--pose-model",
+        choices=["lite", "full", "heavy"],
+        default=None,
+        help="MediaPipe Pose Landmarker model variant (default: full / CAMERABOT_POSE_MODEL)",
+    )
     args = parser.parse_args()
-    main(record_on_start=args.record)
+    main(record_on_start=args.record, pose_model=args.pose_model)

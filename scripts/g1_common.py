@@ -13,13 +13,51 @@ import numpy as np
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPTS_DIR, ".."))
 MODEL_PATH = os.path.join(PROJECT_ROOT, "assets", "g1_23dof.xml")
-MEDIAPIPE_MODEL_PATH = os.path.join(SCRIPTS_DIR, "pose_landmarker_lite.task")
+MEDIAPIPE_MODEL_PATH = None  # Initialized via get_pose_model_config() below
 CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "neutral_pose.json")
 RECORDINGS_DIR = os.path.join(PROJECT_ROOT, "recordings")
 
-MEDIAPIPE_MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
-    "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+POSE_LANDMARKER_MODELS = {
+    "lite": {
+        "filename": "pose_landmarker_lite.task",
+        "url": (
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+            "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+        ),
+    },
+    "full": {
+        "filename": "pose_landmarker_full.task",
+        "url": (
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+            "pose_landmarker_full/float16/latest/pose_landmarker_full.task"
+        ),
+    },
+    "heavy": {
+        "filename": "pose_landmarker_heavy.task",
+        "url": (
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+            "pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task"
+        ),
+    },
+}
+
+
+def get_pose_model_config(model_variant=None):
+    """Return (variant, model_path, model_url) for lite/full/heavy Pose Landmarker models."""
+    raw = model_variant if model_variant is not None else os.environ.get("CAMERABOT_POSE_MODEL", "full")
+    variant = str(raw).strip().lower()
+    if variant not in POSE_LANDMARKER_MODELS:
+        raise ValueError(
+            f"Unsupported pose model variant '{raw}'. Valid options: {sorted(POSE_LANDMARKER_MODELS)}"
+        )
+    spec = POSE_LANDMARKER_MODELS[variant]
+    return variant, os.path.join(SCRIPTS_DIR, spec["filename"]), spec["url"]
+
+
+_env_pose_variant = os.environ.get("CAMERABOT_POSE_MODEL", "full").strip().lower()
+DEFAULT_POSE_MODEL_VARIANT = _env_pose_variant if _env_pose_variant in POSE_LANDMARKER_MODELS else "full"
+DEFAULT_POSE_MODEL_VARIANT, MEDIAPIPE_MODEL_PATH, MEDIAPIPE_MODEL_URL = get_pose_model_config(
+    DEFAULT_POSE_MODEL_VARIANT
 )
 
 # ===================== MEDIAPIPE LANDMARK INDICES =====================
@@ -191,7 +229,15 @@ LEG_RETURN_SPEED = 1.0             # rad/s speed of the return to standing
 
 # Resume ramp constants (shared with arm/waist tracking in pose_to_mujoco.py)
 RESUME_RAMP_FRAMES = 25            # Frames to ramp up smoothing after tracking loss
-BASE_SMOOTHING_ALPHA = 0.25        # Base smoothing factor for resume ramp
+BASE_SMOOTHING_ALPHA = 0.25        # Legacy base smoothing factor for resume ramp
+
+# Configurable One Euro Filter defaults (Casiez et al., CHI 2012)
+LANDMARK_ONE_EURO_MIN_CUTOFF = 1.2   # Hz for 3D pose world landmarks (meters)
+LANDMARK_ONE_EURO_BETA = 6.0         # Speed responsiveness factor for 3D landmarks
+LANDMARK_ONE_EURO_D_CUTOFF = 1.0     # Hz derivative low-pass cutoff
+ARM_ONE_EURO_MIN_CUTOFF = 1.0        # Hz for arm joint targets (radians)
+ARM_ONE_EURO_BETA = 1.5              # Speed responsiveness factor for arm joints
+ARM_ONE_EURO_D_CUTOFF = 1.0          # Hz derivative low-pass cutoff
 
 # In g1_23dof.xml, at right_elbow_joint == 0.0 the forearm points forward (+X)
 # at an interior angle of ~100.6 deg (1.756 rad) from the upper arm.
@@ -365,8 +411,25 @@ STABILIZED_KD = {
 DEFAULT_CALIBRATION_OFFSETS = {name: 0.0 for name in ALL_CONTROL_JOINTS}
 
 
-def ensure_pose_landmarker_model(model_path=MEDIAPIPE_MODEL_PATH):
+def _resolve_pose_model_url(model_path, model_variant=None):
+    """Resolve matching MediaPipe download URL from explicit variant or filename."""
+    if model_variant is not None:
+        _, _, url = get_pose_model_config(model_variant)
+        return url
+    basename = os.path.basename(model_path).lower()
+    for spec in POSE_LANDMARKER_MODELS.values():
+        if spec["filename"].lower() == basename:
+            return spec["url"]
+    return MEDIAPIPE_MODEL_URL
+
+
+def ensure_pose_landmarker_model(model_path=None, model_variant=None):
     """Return absolute path to the MediaPipe pose landmarker model, downloading if missing."""
+    if model_path is None:
+        _, model_path, download_url = get_pose_model_config(model_variant)
+    else:
+        download_url = _resolve_pose_model_url(model_path, model_variant=model_variant)
+
     abs_path = os.path.abspath(model_path)
     if os.path.exists(abs_path) and os.path.getsize(abs_path) > 0:
         return abs_path
@@ -377,7 +440,7 @@ def ensure_pose_landmarker_model(model_path=MEDIAPIPE_MODEL_PATH):
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
         print(f"Downloading MediaPipe model to: {abs_path}")
-        urllib.request.urlretrieve(MEDIAPIPE_MODEL_URL, tmp_path)
+        urllib.request.urlretrieve(download_url, tmp_path)
         if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
             raise RuntimeError("Downloaded model file is empty.")
         os.replace(tmp_path, abs_path)
@@ -749,6 +812,147 @@ def save_leg_calibration(calibration, calibration_file=LEG_CALIBRATION_FILE):
     except Exception as exc:
         print(f"[LEG CALIBRATION] Failed to save: {exc}")
         return False
+
+
+# ===================== ONE EURO FILTER =====================
+class OneEuroFilter:
+    """Adaptive low-pass filter (Casiez et al., CHI 2012) for jitter-free, low-lag signals."""
+
+    def __init__(self, min_cutoff=1.0, beta=0.0, d_cutoff=1.0):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self._initialized = False
+        self._x_prev = 0.0
+        self._dx_prev = 0.0
+        self._t_prev = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        cutoff = max(float(cutoff), 1e-6)
+        tau = 1.0 / (2.0 * np.pi * cutoff)
+        return float(1.0 / (1.0 + tau / dt))
+
+    def filter(self, value, timestamp=None, dt=None, min_cutoff=None, beta=None):
+        """Filter a scalar sample using adaptive cutoff based on signal velocity."""
+        if value is None or not np.isfinite(value):
+            return self._x_prev if self._initialized else 0.0
+
+        val = float(value)
+        if not self._initialized:
+            self._x_prev = val
+            self._dx_prev = 0.0
+            self._t_prev = float(timestamp) if timestamp is not None else None
+            self._initialized = True
+            return val
+
+        if dt is not None and np.isfinite(dt) and dt > 0.0:
+            step_dt = float(dt)
+        elif timestamp is not None and self._t_prev is not None and float(timestamp) > self._t_prev:
+            step_dt = float(timestamp) - self._t_prev
+        else:
+            step_dt = 1.0 / 30.0
+        step_dt = float(np.clip(step_dt, 1e-4, 0.25))
+
+        if timestamp is not None and np.isfinite(timestamp):
+            self._t_prev = float(timestamp)
+
+        raw_dx = (val - self._x_prev) / step_dt
+        a_d = self._alpha(self.d_cutoff, step_dt)
+        dx_hat = float(a_d * raw_dx + (1.0 - a_d) * self._dx_prev)
+
+        mc = self.min_cutoff if min_cutoff is None else float(min_cutoff)
+        b = self.beta if beta is None else float(beta)
+        cutoff = max(1e-6, mc + b * abs(dx_hat))
+        a = self._alpha(cutoff, step_dt)
+        x_hat = float(a * val + (1.0 - a) * self._x_prev)
+
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        return x_hat
+
+    def reset(self, value=None, timestamp=None):
+        """Reset filter state, optionally seeding with an initial position."""
+        if value is None or not np.isfinite(value):
+            self._initialized = False
+            self._x_prev = 0.0
+            self._dx_prev = 0.0
+            self._t_prev = None
+        else:
+            self._initialized = True
+            self._x_prev = float(value)
+            self._dx_prev = 0.0
+            self._t_prev = float(timestamp) if timestamp is not None else None
+
+
+class FilteredLandmark:
+    """Lightweight landmark wrapper matching MediaPipe's .x/.y/.z/.visibility attributes."""
+
+    __slots__ = ("x", "y", "z", "visibility", "presence")
+
+    def __init__(self, x, y, z, visibility=None, presence=None):
+        self.x = float(x)
+        self.y = float(y)
+        self.z = float(z)
+        self.visibility = visibility
+        self.presence = presence
+
+
+class LandmarkOneEuroFilter:
+    """Independent per-landmark 3D One Euro Filter manager (3 filter instances per landmark)."""
+
+    def __init__(
+        self,
+        indices,
+        min_cutoff=LANDMARK_ONE_EURO_MIN_CUTOFF,
+        beta=LANDMARK_ONE_EURO_BETA,
+        d_cutoff=LANDMARK_ONE_EURO_D_CUTOFF,
+    ):
+        self.indices = tuple(int(i) for i in indices)
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.filters = {
+            idx: (
+                OneEuroFilter(self.min_cutoff, self.beta, self.d_cutoff),
+                OneEuroFilter(self.min_cutoff, self.beta, self.d_cutoff),
+                OneEuroFilter(self.min_cutoff, self.beta, self.d_cutoff),
+            )
+            for idx in self.indices
+        }
+
+    def reset(self, indices=None):
+        """Reset filters for specific landmark indices or all managed landmarks."""
+        target_indices = self.indices if indices is None else indices
+        for idx in target_indices:
+            triple = self.filters.get(idx)
+            if triple is not None:
+                for filt in triple:
+                    filt.reset()
+
+    def filter_landmarks(self, landmarks, timestamp, indices=None):
+        """Return a shallow-copied landmark list with managed indices One-Euro-filtered in place."""
+        if landmarks is None:
+            return None
+        out = list(landmarks)
+        target_indices = self.indices if indices is None else indices
+        for idx in target_indices:
+            if idx < 0 or idx >= len(out) or idx not in self.filters:
+                continue
+            lm = out[idx]
+            if lm is None or lm.x is None or lm.y is None or lm.z is None:
+                continue
+            if not (np.isfinite(lm.x) and np.isfinite(lm.y) and np.isfinite(lm.z)):
+                continue
+            fx, fy, fz = self.filters[idx]
+            out[idx] = FilteredLandmark(
+                fx.filter(lm.x, timestamp=timestamp),
+                fy.filter(lm.y, timestamp=timestamp),
+                fz.filter(lm.z, timestamp=timestamp),
+                visibility=getattr(lm, "visibility", None),
+                presence=getattr(lm, "presence", None),
+            )
+        return out
 
 
 class WaistTracker:

@@ -16,7 +16,7 @@ CameraBot tracks **both arms and both hands simultaneously** using a standard la
   - 3D world-landmark pose-to-joint mapping, neutral-pose calibration (`config/neutral_pose.json`), tracking-loss freeze with smooth resume, CSV recording/replay, and single-arm keyboard control (`scripts/keyboard_control_right_arm.py`).
 - **Part 2 (Bilateral Arm Mimic & Hand-Controlled Dex1 Grippers):**
   - **Both Dex1 grippers integrated:** Left and right Dex1 two-finger prismatic grippers (`27` actuated DOFs total: 23 body/arm + 2 right gripper + 2 left gripper), controllable live via webcam hand tracking or manually via keyboard (`scripts/keyboard_control_both_arms.py` and `scripts/keyboard_control_right_arm.py`).
-  - **Simultaneous bilateral webcam tracking (`scripts/pose_to_mujoco.py`):** Tracks both arms concurrently via `map_pose_to_joints()` with independent per-arm visibility (`check_bilateral_landmark_visibility()`), independent `TRACKING LOST` freeze, smooth resume ramps, EMA smoothing, and bilateral neutral-pose calibration.
+  - **Simultaneous bilateral webcam tracking (`scripts/pose_to_mujoco.py`):** Tracks both arms concurrently via `map_pose_to_joints()` with independent per-arm visibility (`check_bilateral_landmark_visibility()`), independent `TRACKING LOST` freeze, smooth resume ramps, configurable **One Euro filtering** on both 3D pose landmarks and joint targets (`OneEuroFilter`, `LandmarkOneEuroFilter`), adaptive every-second-frame Hand Landmarker scheduling (`<25 FPS`), and bilateral neutral-pose calibration.
   - **Calibrated bilateral hand-to-gripper control (`scripts/pose_to_mujoco.py`):** Uses MediaPipe Hand Landmarker (`scripts/hand_landmarker.task`) to compute normalized hand closedness for each hand, matches hands to wrists independently, supports `O` / `F` per-hand open/fist calibration persisted to `config/hand_calibration.json`, and holds last gripper position on hand loss.
   - **Bilateral recording and replay (`scripts/replay_session.py`):** Records and replays both right and left arm targets, gripper finger targets, hand closedness/calibration metadata, and per-arm tracking statuses (backward-compatible with Part 1 single-arm CSVs).
 
@@ -28,7 +28,7 @@ CameraBot tracks **both arms and both hands simultaneously** using a standard la
 
 - **Physics Simulation:** MuJoCo `4.1.0` (`mujoco`, `mujoco.viewer`)
 - **Robot Model:** Unitree G1 23-DOF fixed-base MJCF with left & right Dex1 grippers (`assets/g1_23dof.xml`)
-- **Pose & Hand Estimation:** MediaPipe Pose Landmarker (`pose_landmarker_lite.task`, `pose_world_landmarks` for 3D arm geometry) and MediaPipe Hand Landmarker (`hand_landmarker.task`, 21 landmarks per hand)
+- **Pose & Hand Estimation:** MediaPipe Pose Landmarker (`pose_landmarker_full.task` default, configurable `lite` / `full` / `heavy` via `--pose-model` or `CAMERABOT_POSE_MODEL`; `pose_world_landmarks` for 3D geometry) and MediaPipe Hand Landmarker (`hand_landmarker.task`, 21 landmarks per hand)
 - **Video & HUD:** OpenCV (`opencv-python`)
 - **Math:** NumPy (`numpy`)
 
@@ -53,7 +53,8 @@ P4_camerabot/
 │   ├── test_pose_mapping.py           # Automated validation suite (A-V)
 │   ├── verify_model_viewer.py         # Mesh, actuator, joint limit & stability check
 │   ├── test_g1_load.py                # Quick MJCF inspection script
-│   ├── pose_landmarker_lite.task      # MediaPipe Pose Landmarker model
+│   ├── pose_landmarker_full.task      # MediaPipe Pose Landmarker Full model (default)
+│   ├── pose_landmarker_lite.task      # MediaPipe Pose Landmarker Lite model (optional)
 │   └── hand_landmarker.task           # MediaPipe Hand Landmarker model
 ├── unitree_ros/                       # Upstream Unitree ROS description submodule (reference)
 ├── G1_Arm_Simulation_3_Parts.docx     # 3-part project plan document
@@ -91,7 +92,15 @@ pip install -r requirements.txt
 
 ## 7. MediaPipe Model Setup
 
-The Pose Landmarker model (`scripts/pose_landmarker_lite.task`) and Hand Landmarker model (`scripts/hand_landmarker.task`) are stored in `scripts/`. All tracking scripts resolve these paths relative to `scripts/`, so they work from any working directory. If either file is missing, `ensure_pose_landmarker_model()` / `ensure_hand_landmarker_model()` in `scripts/g1_common.py` automatically downloads it on first run.
+The default Pose Landmarker model (`scripts/pose_landmarker_full.task`) and Hand Landmarker model (`scripts/hand_landmarker.task`) are stored in `scripts/`. All tracking scripts resolve these paths relative to `scripts/`, so they work from any working directory. If a model file is missing, `ensure_pose_landmarker_model()` / `ensure_hand_landmarker_model()` in `scripts/g1_common.py` automatically downloads it on first run.
+
+You can switch Pose Landmarker model variants (`lite`, `full`, or `heavy`) via CLI or environment variable:
+
+```powershell
+python scripts\pose_to_mujoco.py --pose-model full   # Default (higher landmark accuracy)
+python scripts\pose_to_mujoco.py --pose-model lite   # Lighter fallback
+$env:CAMERABOT_POSE_MODEL="lite"; python scripts\pose_to_mujoco.py
+```
 
 ## 8. How to Launch Keyboard Control Simulation
 
@@ -127,9 +136,18 @@ python scripts\keyboard_control_right_arm.py
 ```
 Controls: `W/S`, `A/D`, `Q/E`, `Z/X`, `C/V`, `B`/`N` (right gripper open/close), `SPACE` (reset), `ESC` (exit).
 
-## 9. How to Launch Webcam Tracking and MuJoCo Control
+## 9. Camera Placement & How to Launch Webcam Tracking
 
-Stand facing your webcam with both shoulders, elbows, and wrists clearly visible, then run:
+### Recommended Camera Placement
+For accurate, low-jitter MediaPipe pose and hand tracking:
+- **Camera angle:** Place the camera **directly in front** of the user (avoid side-facing or rear-facing camera positions).
+- **Height:** Position the camera at approximately **chest height**.
+- **Distance:** Stand **1.5–2 metres** back from the camera.
+- **Framing:** Keep your **shoulders, hips, and both arms** clearly visible inside the frame.
+- **Line of sight:** Avoid furniture, overlapping objects, or body parts blocking landmarks (such as elbows or wrists behind the torso).
+
+### Launching Webcam Tracking and MuJoCo Control
+Stand facing your webcam under the conditions above, then run:
 
 ```powershell
 python scripts\pose_to_mujoco.py
@@ -147,7 +165,8 @@ python scripts\webcam_pose_tracker.py
 - **Independent arm visibility & HUD:** Right arm skeleton/HUD renders green when tracking (`R Pitch / Roll / Elbow`), left arm renders cyan (`L Pitch / Roll / Elbow`), and either arm turns red (`RIGHT: TRACKING LOST` / `LEFT: TRACKING LOST`) independently if hidden.
 - **Independent hand-to-gripper control:** Each detected hand maps normalized fingertip-to-wrist closedness to its corresponding Dex1 gripper (`R HAND` / `L HAND` HUD shows raw closedness, normalized closedness, gripper `%`, and calibration range). Hiding a hand freezes that claw at its last position while the other continues tracking.
 - **Independent `TRACKING LOST` protection:** Hiding one arm freezes only that arm at its last valid target while the other arm keeps tracking; hiding both freezes both. When a hidden arm returns, its smoothing alpha ramps back up smoothly to prevent jumps.
-- **FPS & REC overlays:** Displayed on the webcam window.
+- **FPS, model & adaptive hand cadence overlays:** Displayed at the bottom of the webcam window (`FPS | Pose: full | Hand: 1/1 frames` or `1/2 frames` when FPS drops below 25).
+- **One Euro smoothing:** Separate `OneEuroFilter` instances filter 3D landmarks and per-joint targets to minimize stationary jitter while responding quickly to fast arm movements.
 - **Quit:** Press `q` in the webcam window or `ESC` in the MuJoCo viewer.
 
 ## 10. Neutral Pose & Hand Calibration Instructions
@@ -157,7 +176,7 @@ python scripts\webcam_pose_tracker.py
 2. Press `C` (in either the MuJoCo viewer or the webcam window) to start calibration.
 3. Hold **both** arms hanging naturally at your sides in clear view of the webcam.
 4. Wait for a valid visible pose for both arms to be captured (up to 5 seconds).
-5. The terminal and HUD confirm success and save offsets for both arms to `config/neutral_pose.json` (creating `config/` automatically if needed). If both arms are not clearly visible within 5 seconds, calibration cancels safely without overwriting previous offsets.
+5. The terminal and HUD display confirmation (`ARM CAL SAVED: Neutral pose calibrated (R+L)`) and save offsets for both arms to `config/neutral_pose.json` (creating `config/` automatically if needed). You can recalibrate at any time without restarting; hand calibration in `config/hand_calibration.json` stays separate and untouched. If both arms are not clearly visible within 5 seconds, calibration times out safely without overwriting previous offsets.
 
 ### Hand Open / Fist Calibration (`O` / `F` keys)
 1. While `pose_to_mujoco.py` is tracking your hand(s), hold one or both hands **open** and press `O` (in either the webcam window or MuJoCo viewer) to capture open-hand calibration.
