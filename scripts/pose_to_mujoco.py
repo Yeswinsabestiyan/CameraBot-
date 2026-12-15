@@ -64,6 +64,7 @@ from g1_common import (  # noqa: E402
     G1RobotController,
     check_bilateral_landmark_visibility,
     check_bilateral_leg_landmark_visibility,
+    legs_inside_frame,
     compute_calibration_offsets,
     compute_raw_arm_angles,
     compute_raw_left_arm_angles,
@@ -1291,6 +1292,10 @@ def main(record_on_start=False):
                     valid_right_leg, valid_left_leg = check_bilateral_leg_landmark_visibility(
                         image_landmarks, world_landmarks
                     )
+                    # A leg outside the image is guessed by the model (desk/seated user): never track it
+                    r_in_frame, l_in_frame = legs_inside_frame(image_landmarks)
+                    valid_right_leg = valid_right_leg and r_in_frame
+                    valid_left_leg = valid_left_leg and l_in_frame
                 else:
                     valid_right, valid_left = False, False
                     valid_right_leg, valid_left_leg = False, False

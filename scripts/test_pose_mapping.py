@@ -2564,6 +2564,69 @@ def test_leg_visibility_and_tracker_hold_on_loss(controller):
     print("  PASS: Independent leg tracking, freeze past >0.5s, and unaffected opposite leg verified")
 
 
+def test_leg_gating_desk_user_and_return_to_standing(controller):
+    """Stage 4.2: seated/desk user must never drive the legs; debounce; return to standing after long loss."""
+    print("\n=== STAGE 4.2 - Test: LEG GATING FOR DESK USER, DEBOUNCE, RETURN TO STANDING ===")
+    from g1_common import (
+        RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE,
+        check_bilateral_leg_landmark_visibility, legs_inside_frame, BilateralLegTracker,
+        LEG_VALID_FRAMES, LEG_RETURN_DELAY_SEC,
+    )
+
+    def image_lms(vis, ankle_y):
+        lms = [FakeLandmark(0.5, 0.5, 0.0, visibility=1.0) for _ in range(33)]
+        for hip, knee, ank, x in ((RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE, 0.4), (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE, 0.6)):
+            lms[hip] = FakeLandmark(x, 0.60, 0.0, visibility=vis)
+            lms[knee] = FakeLandmark(x, 0.78, 0.0, visibility=vis)
+            lms[ank] = FakeLandmark(x, ankle_y, 0.0, visibility=vis)
+        return lms
+
+    world = make_full_leg_landmarks()
+    # Seated desk user: legs half visible (0.5) and ankles below the frame edge -> must be rejected
+    seated = image_lms(0.5, 1.05)
+    assert check_bilateral_leg_landmark_visibility(seated, world) == (False, False)
+    assert legs_inside_frame(seated) == (False, False)
+    # Even with high reported visibility, an ankle outside the image is a guess -> rejected by in-frame check
+    guessed = image_lms(0.9, 1.05)
+    assert legs_inside_frame(guessed) == (False, False)
+    # Properly standing in frame with clear visibility -> accepted
+    standing = image_lms(0.9, 0.93)
+    assert check_bilateral_leg_landmark_visibility(standing, world) == (True, True)
+    assert legs_inside_frame(standing) == (True, True)
+
+    raised = make_full_leg_landmarks(
+        r_hip=(0.1, 0.0, 0.0), r_knee=(0.1, 0.28, -0.28), r_ankle=(0.1, 0.68, -0.28),
+        l_hip=(-0.1, 0.0, 0.0), l_knee=(-0.1, 0.28, -0.28), l_ankle=(-0.1, 0.68, -0.28),
+    )
+    # Debounce: fewer than LEG_VALID_FRAMES valid frames in a row must not move or activate the leg
+    bt = BilateralLegTracker(controller.joint_ranges)
+    for i in range(LEG_VALID_FRAMES - 1):
+        bt.process_frame(raised, True, True, 1.0 + i * 0.033)
+    assert not bt.right.tracking_active and abs(bt.right.get_targets()["right_hip_pitch_joint"]) < 1e-9
+    bt.process_frame(raised, False, False, 1.0 + 0.2)           # a single invalid frame resets the streak
+    for i in range(LEG_VALID_FRAMES - 1):
+        bt.process_frame(raised, True, True, 1.3 + i * 0.033)
+    assert not bt.right.tracking_active, "Streak must reset after an invalid frame"
+
+    # Track, then lose: hold for the delay, then ease back to standing
+    bt = BilateralLegTracker(controller.joint_ranges)
+    t = 1.0
+    for _ in range(60):
+        bt.process_frame(raised, True, True, t); t += 0.033
+    assert bt.right.tracking_active
+    lifted = bt.right.get_targets()["right_hip_pitch_joint"]
+    assert lifted < -0.5
+    t_lost = t
+    while t - t_lost < LEG_RETURN_DELAY_SEC - 0.2:
+        bt.process_frame(raised, False, False, t); t += 0.033
+    assert abs(bt.right.get_targets()["right_hip_pitch_joint"] - lifted) < 1e-6, "Must hold before the return delay"
+    while t - t_lost < LEG_RETURN_DELAY_SEC + 3.0:
+        bt.process_frame(raised, False, False, t); t += 0.033
+    assert abs(bt.right.get_targets()["right_hip_pitch_joint"]) < 1e-6, "Lost leg must return to standing"
+    assert abs(bt.right.get_targets()["right_knee_joint"]) < 1e-6
+    print("  PASS: Desk/seated user rejected, debounce works, lost leg holds then returns to standing")
+
+
 def test_leg_mujoco_actuation_no_pelvis_lock(controller):
     """Stage 4.1 Test 3: MuJoCo physically moves both legs independently (no pelvis-hip collision lock)."""
     print("\n=== STAGE 4.1 - Test 3: LIVE MUJOCO LEG ACTUATION ===")
@@ -2694,6 +2757,7 @@ def main():
     # Stage 4.1: Bilateral leg tracking & MuJoCo actuation
     test_leg_mapping_and_mirrored_indices(controller)
     test_leg_visibility_and_tracker_hold_on_loss(controller)
+    test_leg_gating_desk_user_and_return_to_standing(controller)
     test_leg_mujoco_actuation_no_pelvis_lock(controller)
     test_leg_csv_recording_and_replay(controller)
     print("\n=== ALL PART 1, STAGE 2, STAGE 3 & STAGE 4.1 AUTOMATED VALIDATIONS PASSED ===")

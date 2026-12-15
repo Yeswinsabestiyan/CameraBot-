@@ -182,6 +182,12 @@ LEG_KNEE_LIMIT = 2.5               # Max knee flexion for tracking
 LEG_DEADBAND = 0.03                # rad (~1.7 deg)
 LEG_EMA_ALPHA = 0.2                # Slightly slower smoothing for stability
 LEG_MAX_SPEED = 3.0                # rad/s maximum angular speed
+# Leg gating (desk webcams rarely see legs; MediaPipe hallucinates hip/knee/ankle when they are hidden)
+LEG_MIN_VISIBILITY = 0.7           # every landmark of a leg must be at least this visible
+LEG_FRAME_MARGIN = 0.03            # hip/knee/ankle must be inside the image by this fraction
+LEG_VALID_FRAMES = 5               # consecutive valid frames required before a leg starts tracking
+LEG_RETURN_DELAY_SEC = 2.0         # after this long without tracking, ease the leg back to standing
+LEG_RETURN_SPEED = 1.0             # rad/s speed of the return to standing
 
 # Resume ramp constants (shared with arm/waist tracking in pose_to_mujoco.py)
 RESUME_RAMP_FRAMES = 25            # Frames to ramp up smoothing after tracking loss
@@ -903,6 +909,8 @@ class LegTracker:
         self.tracking_active = False
         self.was_tracking_lost = True
         self.resume_counter = 0
+        self.valid_streak = 0
+        self._last_call_time = 0.0
 
     def update(self, valid, mapped_targets, raw_angles, now):
         """Update leg tracker with new measurements.
@@ -913,6 +921,17 @@ class LegTracker:
             raw_angles: Dict of raw (uncalibrated) angles for this leg
             now: Current time (time.perf_counter())
         """
+        call_dt = (now - self._last_call_time) if (self._last_call_time > 0.0 and now > self._last_call_time) else (1.0 / 30.0)
+        call_dt = float(min(call_dt, 0.25))
+        self._last_call_time = now
+
+        # Debounce: a leg must be valid for LEG_VALID_FRAMES frames in a row before it may move.
+        if valid and mapped_targets is not None and raw_angles is not None:
+            self.valid_streak += 1
+        else:
+            self.valid_streak = 0
+        valid = valid and self.valid_streak >= LEG_VALID_FRAMES
+
         if valid and mapped_targets is not None and raw_angles is not None:
             dt = (now - self.prev_time) if (self.prev_time > 0.0 and now > self.prev_time) else (1.0 / 30.0)
             dt = float(min(dt, 0.25))
@@ -963,13 +982,25 @@ class LegTracker:
         else:
             # Hold last valid target immediately; transition to TRACKING LOST after grace period
             self.check_timeout(now, timeout_sec=0.5)
+            self._return_to_standing_if_lost(now, call_dt)
+
+    def _return_to_standing_if_lost(self, now, dt):
+        """After a long loss, ease the active joints back to the standing pose instead of holding a raised leg."""
+        if self.tracking_active or self.last_valid_time <= 0.0:
+            return
+        if now - self.last_valid_time <= LEG_RETURN_DELAY_SEC:
+            return
+        step = LEG_RETURN_SPEED * dt
+        for name in self.active_joints:
+            cur = self.smoothed[name]
+            self.smoothed[name] = float(cur - np.sign(cur) * min(abs(cur), step))
 
     def check_timeout(self, now, timeout_sec=0.5):
         """Check if tracking has timed out and transition to hold state."""
         if self.tracking_active and (now - self.last_valid_time > timeout_sec):
             self.tracking_active = False
             self.was_tracking_lost = True
-            print(f"\n[TRACKING] {self.label} leg TRACKING LOST (timeout) - freezing.")
+            print(f"\n[TRACKING] {self.label} leg TRACKING LOST (timeout) - holding, then easing to standing.")
             return True
         return False
 
@@ -998,6 +1029,8 @@ class LegTracker:
         self.tracking_active = False
         self.was_tracking_lost = True
         self.resume_counter = 0
+        self.valid_streak = 0
+        self._last_call_time = 0.0
 
 
 # ===================== BILATERAL LEG TRACKER =====================
@@ -1370,7 +1403,7 @@ def are_left_leg_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
 def check_leg_landmark_visibility(
     image_landmarks,
     world_landmarks=None,
-    min_visibility=0.35,
+    min_visibility=LEG_MIN_VISIBILITY,
     indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
 ):
     """Validate visibility and geometry of leg landmarks for the given landmark indices."""
@@ -1400,7 +1433,7 @@ def check_leg_landmark_visibility(
     return True
 
 
-def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.35):
+def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=LEG_MIN_VISIBILITY):
     """Validate visibility and 3D geometry of right-leg landmarks."""
     return check_leg_landmark_visibility(
         image_landmarks,
@@ -1410,7 +1443,7 @@ def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, m
     )
 
 
-def check_left_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.35):
+def check_left_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=LEG_MIN_VISIBILITY):
     """Validate visibility and 3D geometry of left-leg landmarks."""
     return check_leg_landmark_visibility(
         image_landmarks,
@@ -1420,7 +1453,28 @@ def check_left_leg_landmark_visibility(image_landmarks, world_landmarks=None, mi
     )
 
 
-def check_bilateral_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=0.35):
+def legs_inside_frame(image_landmarks, margin=LEG_FRAME_MARGIN):
+    """Return (right_leg_in_frame, left_leg_in_frame) using normalized IMAGE landmarks.
+
+    A leg whose hip, knee or ankle is outside the image (or within `margin` of the edge) is being
+    guessed by the model, however high its reported visibility is. Seated desk users hit this.
+    """
+    def _inside(indices):
+        if image_landmarks is None or len(image_landmarks) <= max(indices):
+            return False
+        for idx in indices:
+            lm = image_landmarks[idx]
+            if lm.x is None or lm.y is None:
+                return False
+            if not (np.isfinite(lm.x) and np.isfinite(lm.y)):
+                return False
+            if lm.x < margin or lm.x > 1.0 - margin or lm.y < margin or lm.y > 1.0 - margin:
+                return False
+        return True
+    return (_inside((RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE)), _inside((LEFT_HIP, LEFT_KNEE, LEFT_ANKLE)))
+
+
+def check_bilateral_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=LEG_MIN_VISIBILITY):
     """Return (valid_right_leg, valid_left_leg) independently for right and left legs."""
     return (
         check_right_leg_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
