@@ -5,9 +5,58 @@ for CameraBot Part 1.
 import json
 import os
 import urllib.request
+from dataclasses import dataclass
+from typing import Dict, Tuple, Optional, List
 
 import mujoco
 import numpy as np
+
+# IK solver availability - checked lazily to avoid circular imports
+_IK_AVAILABLE = None
+_IK_IMPORT_ERROR = None
+
+def _check_ik_available():
+    """Lazily check if IK solver is available (avoids circular import with g1_ik_solver)."""
+    global _IK_AVAILABLE, _IK_IMPORT_ERROR, LegProportions, LegIKSolver
+    if _IK_AVAILABLE is not None:
+        return _IK_AVAILABLE
+    try:
+        from g1_ik_solver import (
+            LegProportions,
+            LegIKSolver,
+            solve_leg_ik_numerical,
+            forward_kinematics_leg,
+            forward_kinematics_leg_full,
+            estimate_leg_proportions_from_landmarks,
+            compute_ik_leg_targets,
+            get_ik_joint_names,
+            get_direct_joint_names,
+            mediapipe_to_robot_point,
+            apply_waist_yaw_compensation,
+        )
+        _IK_AVAILABLE = True
+        return True
+    except ImportError as _exc:
+        _IK_AVAILABLE = False
+        _IK_IMPORT_ERROR = str(_exc)
+        # Define stubs for type checking
+        LegProportions = None
+        LegIKSolver = None
+        return False
+
+
+# Stubs for type checking (will be replaced if IK becomes available)
+LegProportions = None
+LegIKSolver = None
+def solve_leg_ik_numerical(*args, **kwargs): raise RuntimeError("IK solver not available")
+def forward_kinematics_leg(*args, **kwargs): raise RuntimeError("IK solver not available")
+def forward_kinematics_leg_full(*args, **kwargs): raise RuntimeError("IK solver not available")
+def estimate_leg_proportions_from_landmarks(*args, **kwargs): raise RuntimeError("IK solver not available")
+def compute_ik_leg_targets(*args, **kwargs): raise RuntimeError("IK solver not available")
+def get_ik_joint_names(*args, **kwargs): raise RuntimeError("IK solver not available")
+def get_direct_joint_names(*args, **kwargs): raise RuntimeError("IK solver not available")
+def mediapipe_to_robot_point(*args, **kwargs): raise RuntimeError("IK solver not available")
+def apply_waist_yaw_compensation(*args, **kwargs): raise RuntimeError("IK solver not available")
 
 # ===================== PROJECT PATHS =====================
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -221,9 +270,10 @@ LEG_DEADBAND = 0.03                # rad (~1.7 deg)
 LEG_EMA_ALPHA = 0.2                # Slightly slower smoothing for stability
 LEG_MAX_SPEED = 3.0                # rad/s maximum angular speed
 # Leg gating (desk webcams rarely see legs; MediaPipe hallucinates hip/knee/ankle when they are hidden)
-LEG_MIN_VISIBILITY = 0.7           # every landmark of a leg must be at least this visible
-LEG_FRAME_MARGIN = 0.03            # hip/knee/ankle must be inside the image by this fraction
-LEG_VALID_FRAMES = 5               # consecutive valid frames required before a leg starts tracking
+LEG_MIN_VISIBILITY = 0.55          # hip & knee visibility threshold (rejects half-visible desk guesses <= 0.5)
+LEG_ANKLE_MIN_VISIBILITY = 0.40    # ankles score lower at standing distance; still require in-frame bounds
+LEG_FRAME_MARGIN = 0.015           # hip/knee/ankle must be inside the image by this fraction
+LEG_VALID_FRAMES = 3               # consecutive valid frames required before an inactive leg starts tracking
 LEG_RETURN_DELAY_SEC = 2.0         # after this long without tracking, ease the leg back to standing
 LEG_RETURN_SPEED = 1.0             # rad/s speed of the return to standing
 
@@ -231,12 +281,38 @@ LEG_RETURN_SPEED = 1.0             # rad/s speed of the return to standing
 RESUME_RAMP_FRAMES = 25            # Frames to ramp up smoothing after tracking loss
 BASE_SMOOTHING_ALPHA = 0.25        # Legacy base smoothing factor for resume ramp
 
+# ===================== LEG GEOMETRY (from g1_23dof.xml zero-pose FK) =====================
+# Joint positions in robot frame (pelvis at origin) when all joints = 0
+# Left leg
+L_HIP_PITCH_POS = np.array([0.0, 0.064452, -0.1027])
+L_HIP_ROLL_POS = np.array([0.0, 0.116452, -0.133165])
+L_HIP_YAW_POS = np.array([0.025001, 0.116452, -0.257285])
+L_KNEE_POS = np.array([-0.053272, 0.118601, -0.434625])
+L_ANKLE_PITCH_POS = np.array([-0.053272, 0.118601, -0.734635])
+L_ANKLE_ROLL_POS = np.array([-0.053272, 0.118601, -0.752193])
+
+# Right leg (mirror Y)
+R_HIP_PITCH_POS = np.array([0.0, -0.064452, -0.1027])
+R_HIP_ROLL_POS = np.array([0.0, -0.116452, -0.133165])
+R_HIP_YAW_POS = np.array([0.025001, -0.116452, -0.257285])
+R_KNEE_POS = np.array([-0.053272, -0.118601, -0.434625])
+R_ANKLE_PITCH_POS = np.array([-0.053272, -0.118601, -0.734635])
+R_ANKLE_ROLL_POS = np.array([-0.053272, -0.118601, -0.752193])
+
+# Effective link lengths for IK
+HIP_TO_KNEE_LEN = float(np.linalg.norm(L_KNEE_POS - L_HIP_PITCH_POS))      # ~0.381m
+KNEE_TO_ANKLE_LEN = float(np.linalg.norm(L_ANKLE_ROLL_POS - L_KNEE_POS))   # ~0.318m
+
+# Neutral foot positions (ankle_roll joint at zero pose)
+NEUTRAL_FOOT_LEFT = L_ANKLE_ROLL_POS.copy()
+NEUTRAL_FOOT_RIGHT = R_ANKLE_ROLL_POS.copy()
+
 # Configurable One Euro Filter defaults (Casiez et al., CHI 2012)
-LANDMARK_ONE_EURO_MIN_CUTOFF = 1.2   # Hz for 3D pose world landmarks (meters)
-LANDMARK_ONE_EURO_BETA = 6.0         # Speed responsiveness factor for 3D landmarks
+LANDMARK_ONE_EURO_MIN_CUTOFF = 1.5   # Hz for 3D pose world landmarks (meters)
+LANDMARK_ONE_EURO_BETA = 8.0         # Speed responsiveness factor for 3D landmarks
 LANDMARK_ONE_EURO_D_CUTOFF = 1.0     # Hz derivative low-pass cutoff
-ARM_ONE_EURO_MIN_CUTOFF = 1.0        # Hz for arm joint targets (radians)
-ARM_ONE_EURO_BETA = 1.5              # Speed responsiveness factor for arm joints
+ARM_ONE_EURO_MIN_CUTOFF = 1.2        # Hz for arm joint targets (radians)
+ARM_ONE_EURO_BETA = 3.0              # Speed responsiveness factor for arm joints
 ARM_ONE_EURO_D_CUTOFF = 1.0          # Hz derivative low-pass cutoff
 
 # In g1_23dof.xml, at right_elbow_joint == 0.0 the forearm points forward (+X)
@@ -321,7 +397,7 @@ RIGHT_ARM_KD = {
     "right_shoulder_roll_joint": 20.0,
     "right_shoulder_yaw_joint": 15.0,
     "right_elbow_joint": 20.0,
-    "right_wrist_roll_joint": 0.0,
+    "right_wrist_roll_joint": 1.0,
 }
 
 LEFT_ARM_KP = {
@@ -336,7 +412,7 @@ LEFT_ARM_KD = {
     "left_shoulder_roll_joint": 20.0,
     "left_shoulder_yaw_joint": 15.0,
     "left_elbow_joint": 20.0,
-    "left_wrist_roll_joint": 0.0,
+    "left_wrist_roll_joint": 1.0,
 }
 
 # Dex1 gripper PD gains (force control for prismatic joints, ±20N force limit from MJCF)
@@ -814,6 +890,210 @@ def save_leg_calibration(calibration, calibration_file=LEG_CALIBRATION_FILE):
         return False
 
 
+# ===================== IK LEG CALIBRATION =====================
+
+# IK-specific calibration file (stores leg proportions)
+IK_LEG_CALIBRATION_FILE = os.path.join(PROJECT_ROOT, "config", "ik_leg_calibration.json")
+
+DEFAULT_IK_LEG_CALIBRATION = {
+    "right": {
+        "hip_to_knee": HIP_TO_KNEE_LEN,
+        "knee_to_ankle": KNEE_TO_ANKLE_LEN,
+        "hip_offset_y": abs(R_HIP_PITCH_POS[1]),
+        "hip_offset_z": R_HIP_PITCH_POS[2],
+    },
+    "left": {
+        "hip_to_knee": HIP_TO_KNEE_LEN,
+        "knee_to_ankle": KNEE_TO_ANKLE_LEN,
+        "hip_offset_y": abs(L_HIP_PITCH_POS[1]),
+        "hip_offset_z": L_HIP_PITCH_POS[2],
+    },
+}
+
+
+def load_ik_leg_calibration(calibration_file=IK_LEG_CALIBRATION_FILE):
+    """Load IK leg proportions from JSON, safely falling back to defaults on error."""
+    defaults = dict(DEFAULT_IK_LEG_CALIBRATION)
+    if not os.path.exists(calibration_file):
+        print(f"[IK LEG CALIBRATION] No calibration file at {calibration_file}; using defaults.")
+        return defaults
+
+    try:
+        with open(calibration_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Calibration JSON root must be an object/dict")
+
+        for side in ("right", "left"):
+            if side in data:
+                for key in DEFAULT_IK_LEG_CALIBRATION[side]:
+                    if key in data[side]:
+                        val = float(data[side][key])
+                        if not np.isfinite(val):
+                            raise ValueError(f"Non-finite value for {side}.{key}: {val}")
+                        defaults[side][key] = val
+
+        print(f"[IK LEG CALIBRATION] Loaded from {calibration_file}")
+        for side in ("right", "left"):
+            for key, val in defaults[side].items():
+                print(f"  {side}.{key}: {val:+.3f}")
+        return defaults
+    except Exception as exc:
+        print(f"[IK LEG CALIBRATION] Invalid file at {calibration_file} ({exc}); using defaults.")
+        return dict(DEFAULT_IK_LEG_CALIBRATION)
+
+
+def save_ik_leg_calibration(calibration, calibration_file=IK_LEG_CALIBRATION_FILE):
+    """Save IK leg proportions to JSON."""
+    clean_cal = dict(DEFAULT_IK_LEG_CALIBRATION)
+    for side in ("right", "left"):
+        for key in DEFAULT_IK_LEG_CALIBRATION[side]:
+            val = float(calibration.get(side, {}).get(key, DEFAULT_IK_LEG_CALIBRATION[side][key]))
+            if not np.isfinite(val):
+                print(f"[IK LEG CALIBRATION] Failed to save: non-finite value for {side}.{key}")
+                return False
+            clean_cal[side][key] = val
+
+    try:
+        abs_file = os.path.abspath(calibration_file)
+        os.makedirs(os.path.dirname(abs_file), exist_ok=True)
+        with open(abs_file, "w", encoding="utf-8") as f:
+            json.dump(clean_cal, f, indent=2)
+        print(f"[IK LEG CALIBRATION] Saved to {abs_file}")
+        for side in ("right", "left"):
+            for key, val in clean_cal[side].items():
+                print(f"  {side}.{key}: {val:+.3f}")
+        return True
+    except Exception as exc:
+        print(f"[IK LEG CALIBRATION] Failed to save: {exc}")
+        return False
+
+
+def compute_ik_leg_calibration_offsets(landmarks, waist_yaw=0.0):
+    """
+    Compute IK leg proportions from a neutral standing pose calibration.
+
+    User stands straight, we measure the 3D landmark positions and compute
+    the actual limb lengths in robot frame.
+
+    Returns dict with 'right' and 'left' LegProportions data.
+    """
+    if not _check_ik_available():
+        raise RuntimeError(f"IK solver not available: {_IK_IMPORT_ERROR}")
+
+    right_props = estimate_leg_proportions_from_landmarks(
+        np.array([landmarks[RIGHT_HIP].x, landmarks[RIGHT_HIP].y, landmarks[RIGHT_HIP].z]),
+        np.array([landmarks[RIGHT_KNEE].x, landmarks[RIGHT_KNEE].y, landmarks[RIGHT_KNEE].z]),
+        np.array([landmarks[RIGHT_ANKLE].x, landmarks[RIGHT_ANKLE].y, landmarks[RIGHT_ANKLE].z]),
+        waist_yaw=waist_yaw,
+        side="right",
+    )
+
+    left_props = estimate_leg_proportions_from_landmarks(
+        np.array([landmarks[LEFT_HIP].x, landmarks[LEFT_HIP].y, landmarks[LEFT_HIP].z]),
+        np.array([landmarks[LEFT_KNEE].x, landmarks[LEFT_KNEE].y, landmarks[LEFT_KNEE].z]),
+        np.array([landmarks[LEFT_ANKLE].x, landmarks[LEFT_ANKLE].y, landmarks[LEFT_ANKLE].z]),
+        waist_yaw=waist_yaw,
+        side="left",
+    )
+
+    return {
+        "right": {
+            "hip_to_knee": right_props.hip_to_knee,
+            "knee_to_ankle": right_props.knee_to_ankle,
+            "hip_offset_y": right_props.hip_offset_y,
+            "hip_offset_z": right_props.hip_offset_z,
+        },
+        "left": {
+            "hip_to_knee": left_props.hip_to_knee,
+            "knee_to_ankle": left_props.knee_to_ankle,
+            "hip_offset_y": left_props.hip_offset_y,
+            "hip_offset_z": left_props.hip_offset_z,
+        },
+    }
+
+
+def get_ik_leg_proportions(calibration_data=None, side="right"):
+    """Get LegProportions object from calibration data or defaults."""
+    if not _check_ik_available():
+        raise RuntimeError(f"IK solver not available: {_IK_IMPORT_ERROR}")
+
+    if calibration_data is None:
+        calibration_data = load_ik_leg_calibration()
+
+    side_data = calibration_data.get(side, DEFAULT_IK_LEG_CALIBRATION[side])
+    return LegProportions(
+        hip_to_knee=side_data["hip_to_knee"],
+        knee_to_ankle=side_data["knee_to_ankle"],
+        hip_offset_y=side_data["hip_offset_y"],
+        hip_offset_z=side_data["hip_offset_z"],
+    )
+
+
+def map_legs_to_joints_ik(
+    landmarks,
+    joint_ranges,
+    waist_yaw=0.0,
+    ik_solvers=None,
+    calibration_data=None,
+):
+    """
+    Map 3D MediaPipe landmarks to G1 leg targets using IK (both legs).
+
+    Args:
+        landmarks: MediaPipe world landmarks
+        joint_ranges: Joint range dictionary from G1RobotController
+        waist_yaw: Torso yaw compensation
+        ik_solvers: Tuple of (right_solver, left_solver) or None to create new
+        calibration_data: IK leg calibration data from load_ik_leg_calibration()
+
+    Returns:
+        Dict of joint targets for all 12 leg joints, ik_solvers tuple
+    """
+    if not _check_ik_available():
+        raise RuntimeError(f"IK solver not available: {_IK_IMPORT_ERROR}")
+
+    if calibration_data is None:
+        calibration_data = load_ik_leg_calibration()
+
+    right_props = get_ik_leg_proportions(calibration_data, "right")
+    left_props = get_ik_leg_proportions(calibration_data, "left")
+
+    right_solver, left_solver = None, None
+    if ik_solvers is not None:
+        right_solver, left_solver = ik_solvers
+
+    if right_solver is None:
+        right_solver = LegIKSolver("right", right_props)
+    if left_solver is None:
+        left_solver = LegIKSolver("left", left_props)
+
+    # Right leg
+    hip_mp_r = np.array([landmarks[RIGHT_HIP].x, landmarks[RIGHT_HIP].y, landmarks[RIGHT_HIP].z])
+    knee_mp_r = np.array([landmarks[RIGHT_KNEE].x, landmarks[RIGHT_KNEE].y, landmarks[RIGHT_KNEE].z])
+    ankle_mp_r = np.array([landmarks[RIGHT_ANKLE].x, landmarks[RIGHT_ANKLE].y, landmarks[RIGHT_ANKLE].z])
+
+    # Left leg
+    hip_mp_l = np.array([landmarks[LEFT_HIP].x, landmarks[LEFT_HIP].y, landmarks[LEFT_HIP].z])
+    knee_mp_l = np.array([landmarks[LEFT_KNEE].x, landmarks[LEFT_KNEE].y, landmarks[LEFT_KNEE].z])
+    ankle_mp_l = np.array([landmarks[LEFT_ANKLE].x, landmarks[LEFT_ANKLE].y, landmarks[LEFT_ANKLE].z])
+
+    # Compute targets
+    right_targets = right_solver.compute_targets(hip_mp_r, knee_mp_r, ankle_mp_r, waist_yaw)
+    left_targets = left_solver.compute_targets(hip_mp_l, knee_mp_l, ankle_mp_l, waist_yaw)
+
+    # Apply joint limits from MJCF
+    targets = {}
+    for name, val in right_targets.items():
+        low, high = joint_ranges[name]
+        targets[name] = float(np.clip(val, low, high))
+    for name, val in left_targets.items():
+        low, high = joint_ranges[name]
+        targets[name] = float(np.clip(val, low, high))
+
+    return targets, (right_solver, left_solver)
+
+
 # ===================== ONE EURO FILTER =====================
 class OneEuroFilter:
     """Adaptive low-pass filter (Casiez et al., CHI 2012) for jitter-free, low-lag signals."""
@@ -1129,14 +1409,17 @@ class LegTracker:
         call_dt = float(min(call_dt, 0.25))
         self._last_call_time = now
 
-        # Debounce: a leg must be valid for LEG_VALID_FRAMES frames in a row before it may move.
-        if valid and mapped_targets is not None and raw_angles is not None:
+        # Debounce: an inactive/lost leg must be valid for LEG_VALID_FRAMES frames in a row
+        # before activation (blocking desk glitches); once active, single-frame blips hold without
+        # forcing another full streak lock until check_timeout() expires tracking (>0.5s).
+        has_sample = bool(valid and mapped_targets is not None and raw_angles is not None)
+        if has_sample:
             self.valid_streak += 1
         else:
             self.valid_streak = 0
-        valid = valid and self.valid_streak >= LEG_VALID_FRAMES
+        debounced_valid = has_sample and (self.tracking_active or self.valid_streak >= LEG_VALID_FRAMES)
 
-        if valid and mapped_targets is not None and raw_angles is not None:
+        if debounced_valid:
             dt = (now - self.prev_time) if (self.prev_time > 0.0 and now > self.prev_time) else (1.0 / 30.0)
             dt = float(min(dt, 0.25))
             self.prev_time = now
@@ -1604,40 +1887,156 @@ def are_left_leg_vectors_valid(landmarks, min_norm=MIN_VECTOR_NORM):
     )
 
 
+def _leg_part_thresholds(min_visibility=None, ankle_min_visibility=None):
+    """Resolve (hip, knee, ankle) visibility thresholds consistently."""
+    if min_visibility is None:
+        hk = LEG_MIN_VISIBILITY
+        ak = LEG_ANKLE_MIN_VISIBILITY if ankle_min_visibility is None else float(ankle_min_visibility)
+    else:
+        hk = float(min_visibility)
+        ak = float(min_visibility) if ankle_min_visibility is None else float(ankle_min_visibility)
+    return (hk, hk, ak)
+
+
+def _check_single_leg_in_frame(image_landmarks, indices, margin=LEG_FRAME_MARGIN):
+    """Return per-part (hip_in, knee_in, ankle_in) booleans for one leg."""
+    if image_landmarks is None or len(image_landmarks) <= max(indices):
+        return (False, False, False)
+    parts_in = []
+    for idx in indices:
+        lm = image_landmarks[idx]
+        if lm.x is None or lm.y is None or not (np.isfinite(lm.x) and np.isfinite(lm.y)):
+            parts_in.append(False)
+        elif lm.x < margin or lm.x > 1.0 - margin or lm.y < margin or lm.y > 1.0 - margin:
+            parts_in.append(False)
+        else:
+            parts_in.append(True)
+    return tuple(parts_in)
+
+
+def diagnose_leg_tracking(
+    image_landmarks,
+    world_landmarks=None,
+    indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
+    min_visibility=None,
+    ankle_min_visibility=None,
+    frame_margin=LEG_FRAME_MARGIN,
+):
+    """Inspect leg landmarks and return visibility, in-frame flags, validity, and rejection reason."""
+    part_names = ("hip", "kn", "ank")
+    thresholds = _leg_part_thresholds(min_visibility, ankle_min_visibility)
+
+    if image_landmarks is None or len(image_landmarks) <= max(indices):
+        return {
+            "valid_vis": False,
+            "in_frame": False,
+            "valid": False,
+            "visibilities": (0.0, 0.0, 0.0),
+            "in_frame_parts": (False, False, False),
+            "reason": "NO_POSE",
+        }
+
+    vis_list = []
+    coords_finite = True
+    low_vis_fails = []
+    for part_name, idx, thresh in zip(part_names, indices, thresholds):
+        lm = image_landmarks[idx]
+        vis = getattr(lm, "visibility", None)
+        vis_val = float(vis) if (vis is not None and np.isfinite(vis)) else 0.0
+        vis_list.append(vis_val)
+        if lm.x is None or lm.y is None or not (np.isfinite(lm.x) and np.isfinite(lm.y)):
+            coords_finite = False
+        if vis is None or not np.isfinite(vis) or vis <= thresh:
+            low_vis_fails.append(f"{part_name}={vis_val:.2f}<={thresh:.2f}")
+
+    in_frame_parts = _check_single_leg_in_frame(image_landmarks, indices, margin=frame_margin)
+    in_frame = all(in_frame_parts)
+
+    world_vis_fail = None
+    if world_landmarks is not None:
+        vec_ok = are_leg_vectors_valid(world_landmarks, indices=indices)
+        if len(world_landmarks) > max(indices):
+            for part_name, idx, thresh in zip(part_names, indices, thresholds):
+                wlm = world_landmarks[idx]
+                wvis = getattr(wlm, "visibility", None)
+                if wvis is not None and (not np.isfinite(wvis) or wvis <= thresh):
+                    if world_vis_fail is None:
+                        wv_val = float(wvis) if np.isfinite(wvis) else 0.0
+                        world_vis_fail = f"{part_name}={wv_val:.2f}<={thresh:.2f}"
+        else:
+            vec_ok = False
+    else:
+        vec_ok = are_leg_vectors_valid(image_landmarks, indices=indices)
+
+    vis_ok = coords_finite and (len(low_vis_fails) == 0) and (world_vis_fail is None) and vec_ok
+    if not coords_finite:
+        reason = "NAN_LM"
+    elif not in_frame:
+        out_parts = [p for p, ok in zip(part_names, in_frame_parts) if not ok]
+        reason = f"OUT_OF_FRAME({','.join(out_parts)})"
+    elif low_vis_fails:
+        reason = f"LOW_VIS({low_vis_fails[0]})"
+    elif world_vis_fail is not None:
+        reason = f"LOW_WVIS({world_vis_fail})"
+    elif not vec_ok:
+        reason = "BAD_3D_VEC"
+    else:
+        reason = "OK"
+
+    return {
+        "valid_vis": bool(vis_ok),
+        "in_frame": bool(in_frame),
+        "valid": bool(vis_ok and in_frame),
+        "visibilities": tuple(vis_list),
+        "in_frame_parts": in_frame_parts,
+        "reason": reason,
+    }
+
+
+def diagnose_bilateral_leg_tracking(
+    image_landmarks,
+    world_landmarks=None,
+    min_visibility=None,
+    ankle_min_visibility=None,
+    frame_margin=LEG_FRAME_MARGIN,
+):
+    """Return independent (right_diag, left_diag) dictionaries from diagnose_leg_tracking."""
+    r_diag = diagnose_leg_tracking(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
+        min_visibility=min_visibility,
+        ankle_min_visibility=ankle_min_visibility,
+        frame_margin=frame_margin,
+    )
+    l_diag = diagnose_leg_tracking(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        indices=(LEFT_HIP, LEFT_KNEE, LEFT_ANKLE),
+        min_visibility=min_visibility,
+        ankle_min_visibility=ankle_min_visibility,
+        frame_margin=frame_margin,
+    )
+    return r_diag, l_diag
+
+
 def check_leg_landmark_visibility(
     image_landmarks,
     world_landmarks=None,
-    min_visibility=LEG_MIN_VISIBILITY,
+    min_visibility=None,
     indices=(RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
 ):
     """Validate visibility and geometry of leg landmarks for the given landmark indices."""
-    if image_landmarks is None or len(image_landmarks) <= max(indices):
-        return False
-
-    for idx in indices:
-        lm = image_landmarks[idx]
-        vis = getattr(lm, "visibility", None)
-        if vis is None or not np.isfinite(vis) or vis <= min_visibility:
-            return False
-        if lm.x is None or lm.y is None or not (np.isfinite(lm.x) and np.isfinite(lm.y)):
-            return False
-
-    if world_landmarks is not None:
-        if not are_leg_vectors_valid(world_landmarks, indices=indices):
-            return False
-        for idx in indices:
-            wlm = world_landmarks[idx]
-            wvis = getattr(wlm, "visibility", None)
-            if wvis is not None and (not np.isfinite(wvis) or wvis <= min_visibility):
-                return False
-    else:
-        if not are_leg_vectors_valid(image_landmarks, indices=indices):
-            return False
-
-    return True
+    diag = diagnose_leg_tracking(
+        image_landmarks,
+        world_landmarks=world_landmarks,
+        indices=indices,
+        min_visibility=min_visibility,
+    )
+    return diag["valid_vis"]
 
 
-def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=LEG_MIN_VISIBILITY):
+def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=None):
     """Validate visibility and 3D geometry of right-leg landmarks."""
     return check_leg_landmark_visibility(
         image_landmarks,
@@ -1647,7 +2046,7 @@ def check_right_leg_landmark_visibility(image_landmarks, world_landmarks=None, m
     )
 
 
-def check_left_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=LEG_MIN_VISIBILITY):
+def check_left_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=None):
     """Validate visibility and 3D geometry of left-leg landmarks."""
     return check_leg_landmark_visibility(
         image_landmarks,
@@ -1663,22 +2062,12 @@ def legs_inside_frame(image_landmarks, margin=LEG_FRAME_MARGIN):
     A leg whose hip, knee or ankle is outside the image (or within `margin` of the edge) is being
     guessed by the model, however high its reported visibility is. Seated desk users hit this.
     """
-    def _inside(indices):
-        if image_landmarks is None or len(image_landmarks) <= max(indices):
-            return False
-        for idx in indices:
-            lm = image_landmarks[idx]
-            if lm.x is None or lm.y is None:
-                return False
-            if not (np.isfinite(lm.x) and np.isfinite(lm.y)):
-                return False
-            if lm.x < margin or lm.x > 1.0 - margin or lm.y < margin or lm.y > 1.0 - margin:
-                return False
-        return True
-    return (_inside((RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE)), _inside((LEFT_HIP, LEFT_KNEE, LEFT_ANKLE)))
+    r_in = all(_check_single_leg_in_frame(image_landmarks, (RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE), margin=margin))
+    l_in = all(_check_single_leg_in_frame(image_landmarks, (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE), margin=margin))
+    return (r_in, l_in)
 
 
-def check_bilateral_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=LEG_MIN_VISIBILITY):
+def check_bilateral_leg_landmark_visibility(image_landmarks, world_landmarks=None, min_visibility=None):
     """Return (valid_right_leg, valid_left_leg) independently for right and left legs."""
     return (
         check_right_leg_landmark_visibility(image_landmarks, world_landmarks=world_landmarks, min_visibility=min_visibility),
@@ -1730,157 +2119,175 @@ def compensate_torso_yaw(pt, waist_yaw):
     return np.array([x * cw - z * sw, float(pt[1]), x * sw + z * cw], dtype=float)
 
 
-def compute_raw_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0):
-    """Compute uncalibrated G1 right-arm joint angles from 3D MediaPipe landmarks.
+def _rot_x(angle):
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=float)
 
-    Kinematics match assets/g1_23dof.xml:
-      - right_shoulder_pitch_joint (axis +Y): 0 = arm down (-Z), negative = raise forward (+X).
-      - right_shoulder_roll_joint  (axis +X): 0 = arm down (-Z), negative = raise sideways right (-Y).
-      - right_shoulder_yaw_joint   (axis +Z): fixed to 0.0 in Part 1 (unobservable from 3 landmarks).
-      - right_elbow_joint          (axis +Y): +1.386 = straight arm, 0.0 = ~100 deg bent, negative = flexed.
-      - right_wrist_roll_joint     (axis +X): fixed to 0.0 in Part 1 (unobservable from 3 landmarks).
 
-    Args:
-        landmarks: MediaPipe world landmarks
-        prev_pitch: Previous shoulder pitch for continuity
-        waist_yaw: Torso yaw angle (radians) to compensate for (+left / CCW from above).
-                   Rotates shoulder/elbow/wrist into torso-relative frame before computing arm angles.
+def _rot_y(angle):
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=float)
+
+
+def _rot_z(angle):
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+
+
+# Exact G1 MJCF arm chain constants from assets/g1_23dof.xml
+_G1_SHOULDER_CANT_RAD = 2.0 * float(np.arctan2(0.139201, 0.990264))  # ~16.0 deg cant
+
+
+def _compute_raw_arm_angles_for_side(
+    landmarks,
+    side="right",
+    prev_pitch=None,
+    prev_roll=None,
+    waist_yaw=0.0,
+):
+    """Exact closed-form 4-DOF analytical IK for G1 right or left arm from 3D MediaPipe landmarks.
+
+    Matches assets/g1_23dof.xml kinematic chain including:
+      - +/-16.0 deg shoulder_pitch_link / shoulder_roll_link cant around X
+      - Upper arm offset: shoulder_roll -> shoulder_yaw [0, +/-0.00624, -0.1032] + elbow [0.015783, 0, -0.080518]
+      - Forearm offset: elbow -> dex1_base [0.1, +/-0.00188791, -0.01]
+      - 1-step shoulder_yaw refinement to cancel elbow offset swing
+    Solves (shoulder_pitch, shoulder_roll, shoulder_yaw, elbow) with wrist_roll held at 0.0.
     """
-    if not are_arm_vectors_valid(landmarks):
-        return dict(DEFAULT_RIGHT_ARM_HANGING)
+    is_right = side == "right"
+    if is_right:
+        default_pose = DEFAULT_RIGHT_ARM_HANGING
+        valid = are_arm_vectors_valid(landmarks)
+        s_idx, e_idx, w_idx = RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST
+        s_sign = -1.0
+        roll_low, roll_high = -2.2515, 1.5882
+    else:
+        default_pose = DEFAULT_LEFT_ARM_HANGING
+        valid = are_left_arm_vectors_valid(landmarks)
+        s_idx, e_idx, w_idx = LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST
+        s_sign = 1.0
+        roll_low, roll_high = -1.5882, 2.2515
 
-    shoulder = compensate_torso_yaw(get_landmark_3d(landmarks, RIGHT_SHOULDER), waist_yaw)
-    elbow = compensate_torso_yaw(get_landmark_3d(landmarks, RIGHT_ELBOW), waist_yaw)
-    wrist = compensate_torso_yaw(get_landmark_3d(landmarks, RIGHT_WRIST), waist_yaw)
+    if not valid:
+        return dict(default_pose)
+
+    shoulder = compensate_torso_yaw(get_landmark_3d(landmarks, s_idx), waist_yaw)
+    elbow = compensate_torso_yaw(get_landmark_3d(landmarks, e_idx), waist_yaw)
+    wrist = compensate_torso_yaw(get_landmark_3d(landmarks, w_idx), waist_yaw)
 
     se_robot = mp_to_robot_vector(elbow - shoulder)
-    se_norm_len = float(np.linalg.norm(se_robot))
-    if se_norm_len < MIN_VECTOR_NORM:
-        return dict(DEFAULT_RIGHT_ARM_HANGING)
+    ew_robot = mp_to_robot_vector(wrist - elbow)
+    se_len = float(np.linalg.norm(se_robot))
+    ew_len = float(np.linalg.norm(ew_robot))
+    if se_len < MIN_VECTOR_NORM or ew_len < MIN_VECTOR_NORM:
+        return dict(default_pose)
 
-    u = se_robot / se_norm_len
-    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
-    r_xz = float(np.hypot(ux, uz))
+    hua = se_robot / se_len
+    hfa = ew_robot / ew_len
 
-    # Shoulder roll: angle away from sagittal (X-Z) plane toward -Y (negative = abduction).
-    shoulder_roll = float(np.arctan2(uy, r_xz))
+    alpha = s_sign * _G1_SHOULDER_CANT_RAD
+    p_sy = np.array([0.0, s_sign * 0.00624, -0.1032], dtype=float)
+    p_el = np.array([0.015783, 0.0, -0.080518], dtype=float)
+    f0 = np.array([0.1, s_sign * 0.00188791, -0.01], dtype=float)
+    f0 /= float(np.linalg.norm(f0))
 
-    # When raising the arm sideways above shoulder height (uz > 0, uy < 0, |ux| < |uy|),
-    # smoothly continue roll past -pi/2 so pitch does not jump by +/-180 deg.
-    if uz > 0.0 and uy < 0.0 and abs(ux) < abs(uy):
-        w_lat = float(np.clip(1.0 - abs(ux) / (abs(uy) + 1e-6), 0.0, 1.0))
-        roll_lat = float(np.arctan2(uy, -uz))
-        shoulder_roll = w_lat * roll_lat + (1.0 - w_lat) * shoulder_roll
+    pitch_low, pitch_high = -3.0892, 2.6704
+    yaw_low, yaw_high = -2.618, 2.618
+    elbow_low, elbow_high = -1.0472, 2.0944
 
-    # Shoulder pitch: angle from hanging straight down (-Z) toward forward (+X).
-    # Negative pitch raises the arm forward, matching right-hand rule around +Y.
-    if r_xz < MIN_VECTOR_NORM:
-        shoulder_pitch = 0.0
-    else:
-        if shoulder_roll < -np.pi / 2.0:
-            raw_pitch = float(np.arctan2(ux, uz))
-        elif uz > 0.85 and abs(ux) < 0.05:
-            # Guard against +/-pi flip from -0.0/+0.0 when arm points nearly straight overhead.
-            raw_pitch = -np.pi
+    # Transform desired upper arm vector into canted shoulder_pitch_link frame
+    v = _rot_x(-alpha) @ hua
+
+    def _solve_pitch_roll(u_local):
+        u_unit = u_local / float(np.linalg.norm(u_local))
+        r_amp = float(np.hypot(u_unit[1], u_unit[2]))
+        if r_amp < MIN_VECTOR_NORM:
+            return 0.0, 0.0
+        vy = float(np.clip(v[1], -r_amp + 1e-6, r_amp - 1e-6))
+        phi0 = float(np.arctan2(-u_unit[2], u_unit[1]))
+        dphi = float(np.arccos(np.clip(vy / r_amp, -1.0, 1.0)))
+
+        candidates = []
+        for phi in (phi0 + dphi, phi0 - dphi):
+            roll = normalize_angle(phi + alpha)
+            w = _rot_x(phi) @ u_unit
+            p = float(np.arctan2(w[2] * v[0] - w[0] * v[2], w[0] * v[0] + w[2] * v[2]))
+            if prev_pitch is not None and np.isfinite(prev_pitch):
+                p = min((p, p - 2.0 * np.pi, p + 2.0 * np.pi), key=lambda c: abs(c - prev_pitch))
+            penalty = 0.0
+            if roll < roll_low or roll > roll_high:
+                penalty += 100.0 + min(abs(roll - roll_low), abs(roll - roll_high))
+            if p < pitch_low or p > pitch_high:
+                penalty += 100.0 + min(abs(p - pitch_low), abs(p - pitch_high))
+            if (
+                prev_pitch is not None
+                and np.isfinite(prev_pitch)
+                and prev_roll is not None
+                and np.isfinite(prev_roll)
+            ):
+                dist = 0.4 * abs(p - prev_pitch) + abs(roll - prev_roll)
+            else:
+                dist = 0.2 * abs(roll) + 0.05 * abs(p)
+                if abs(p) > 2.2:
+                    dist += 0.5 * (abs(p) - 2.2)
+            candidates.append((penalty + dist, p, roll))
+        candidates.sort(key=lambda item: item[0])
+        _, best_p, best_r = candidates[0]
+        return (
+            float(np.clip(best_p, pitch_low, pitch_high)),
+            float(np.clip(best_r, roll_low, roll_high)),
+        )
+
+    def _solve_yaw_elbow(p, r, u_local):
+        phi = r - alpha
+        R_sr = _rot_x(alpha) @ _rot_y(p) @ _rot_x(phi)
+        f_loc = R_sr.T @ hfa
+        u_unit = u_local / float(np.linalg.norm(u_local))
+        interior = float(np.arccos(np.clip(np.dot(-u_unit, f_loc), -1.0, 1.0)))
+        # Attenuate shoulder_yaw cleanly toward 0 when arm is near straight extension (singular azimuth)
+        ext_w = float(np.clip((np.pi - interior - np.radians(15.0)) / np.radians(20.0), 0.0, 1.0))
+        r_xy = float(np.hypot(f_loc[0], f_loc[1]))
+        if r_xy < 0.05:
+            y = 0.0
         else:
-            raw_pitch = float(np.arctan2(-ux, -uz))
+            raw_y = normalize_angle(float(np.arctan2(f_loc[1], f_loc[0]) - np.arctan2(f0[1], f0[0])))
+            y = float(np.clip(raw_y * ext_w, yaw_low, yaw_high))
+        f2 = _rot_z(-y) @ f_loc
+        eb = float(np.arctan2(f0[2] * f2[0] - f0[0] * f2[2], f0[0] * f2[0] + f0[2] * f2[2]))
+        return y, float(np.clip(eb, elbow_low, elbow_high))
 
-        if prev_pitch is not None:
-            candidates = (raw_pitch, raw_pitch - 2.0 * np.pi, raw_pitch + 2.0 * np.pi)
-            raw_pitch = min(candidates, key=lambda c: abs(c - prev_pitch))
+    u0 = p_sy + p_el
+    shoulder_pitch, shoulder_roll = _solve_pitch_roll(u0)
+    shoulder_yaw, elbow_joint = _solve_yaw_elbow(shoulder_pitch, shoulder_roll, u0)
 
-        # Attenuate pitch near sideways gimbal axis (r_xz -> 0) so landmark noise cannot spin pitch.
-        singularity_weight = float(np.clip((r_xz - 0.15) / 0.35, 0.0, 1.0))
-        shoulder_pitch = raw_pitch * singularity_weight
+    # 1-step refinement accounting for elbow link X-offset rotation under shoulder_yaw
+    if abs(shoulder_yaw) > 1e-4:
+        u_yaw = p_sy + (_rot_z(shoulder_yaw) @ p_el)
+        shoulder_pitch, shoulder_roll = _solve_pitch_roll(u_yaw)
+        shoulder_yaw, elbow_joint = _solve_yaw_elbow(shoulder_pitch, shoulder_roll, u_yaw)
 
-    # Elbow interior angle: pi (180 deg) when straight -> +1.386 rad on G1; pi/2 (90 deg) -> -0.185 rad.
-    elbow_interior = calculate_angle(shoulder, elbow, wrist)
-    elbow_joint = float(elbow_interior - ELBOW_STRAIGHT_OFFSET)
-
+    prefix = side
     return {
-        "right_shoulder_pitch_joint": shoulder_pitch,
-        "right_shoulder_roll_joint": shoulder_roll,
-        "right_shoulder_yaw_joint": 0.0,
-        "right_elbow_joint": elbow_joint,
-        "right_wrist_roll_joint": 0.0,
+        f"{prefix}_shoulder_pitch_joint": shoulder_pitch,
+        f"{prefix}_shoulder_roll_joint": shoulder_roll,
+        f"{prefix}_shoulder_yaw_joint": shoulder_yaw,
+        f"{prefix}_elbow_joint": elbow_joint,
+        f"{prefix}_wrist_roll_joint": 0.0,
     }
 
 
-def compute_raw_left_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0):
-    """Compute uncalibrated G1 left-arm joint angles from 3D MediaPipe landmarks.
+def compute_raw_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0, prev_roll=None):
+    """Compute uncalibrated G1 right-arm joint angles from 3D MediaPipe landmarks."""
+    return _compute_raw_arm_angles_for_side(
+        landmarks, side="right", prev_pitch=prev_pitch, prev_roll=prev_roll, waist_yaw=waist_yaw
+    )
 
-    Uses anatomical-left landmarks (12, 14, 16) which appear on the LEFT side
-    of the mirrored webcam image.
 
-    Kinematics match assets/g1_23dof.xml (mirrored from right arm):
-      - left_shoulder_pitch_joint (axis +Y): 0 = arm down (-Z), negative = raise forward (+X).
-      - left_shoulder_roll_joint  (axis +X): 0 = arm down (-Z), POSITIVE = raise sideways left (+Y).
-      - left_shoulder_yaw_joint   (axis +Z): fixed to 0.0 (unobservable from 3 landmarks).
-      - left_elbow_joint          (axis +Y): +1.386 = straight arm, 0.0 = ~100 deg bent, negative = flexed.
-      - left_wrist_roll_joint     (axis +X): fixed to 0.0 (unobservable from 3 landmarks).
-
-    Args:
-        landmarks: MediaPipe world landmarks
-        prev_pitch: Previous shoulder pitch for continuity
-        waist_yaw: Torso yaw angle (radians) to compensate for (+left / CCW from above).
-                   Rotates shoulder/elbow/wrist into torso-relative frame before computing arm angles.
-    """
-    if not are_left_arm_vectors_valid(landmarks):
-        return dict(DEFAULT_LEFT_ARM_HANGING)
-
-    shoulder = compensate_torso_yaw(get_landmark_3d(landmarks, LEFT_SHOULDER), waist_yaw)
-    elbow = compensate_torso_yaw(get_landmark_3d(landmarks, LEFT_ELBOW), waist_yaw)
-    wrist = compensate_torso_yaw(get_landmark_3d(landmarks, LEFT_WRIST), waist_yaw)
-
-    se_robot = mp_to_robot_vector(elbow - shoulder)
-    se_norm_len = float(np.linalg.norm(se_robot))
-    if se_norm_len < MIN_VECTOR_NORM:
-        return dict(DEFAULT_LEFT_ARM_HANGING)
-
-    u = se_robot / se_norm_len
-    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
-    r_xz = float(np.hypot(ux, uz))
-
-    # Left shoulder roll: angle away from sagittal (X-Z) plane toward +Y (positive = abduction).
-    # This is MIRRORED from right arm: right uses negative for side raise, left uses positive.
-    shoulder_roll = float(np.arctan2(uy, r_xz))
-
-    # When raising the arm sideways above shoulder height (uz > 0, uy > 0, |ux| < |uy|),
-    # smoothly continue roll past +pi/2 so pitch does not jump by +/-180 deg.
-    if uz > 0.0 and uy > 0.0 and abs(ux) < abs(uy):
-        w_lat = float(np.clip(1.0 - abs(ux) / (abs(uy) + 1e-6), 0.0, 1.0))
-        roll_lat = float(np.arctan2(uy, -uz))
-        shoulder_roll = w_lat * roll_lat + (1.0 - w_lat) * shoulder_roll
-
-    # Shoulder pitch: same as right arm (negative raises forward)
-    if r_xz < MIN_VECTOR_NORM:
-        shoulder_pitch = 0.0
-    else:
-        if shoulder_roll > np.pi / 2.0:
-            raw_pitch = float(np.arctan2(ux, uz))
-        elif uz > 0.85 and abs(ux) < 0.05:
-            raw_pitch = -np.pi
-        else:
-            raw_pitch = float(np.arctan2(-ux, -uz))
-
-        if prev_pitch is not None:
-            candidates = (raw_pitch, raw_pitch - 2.0 * np.pi, raw_pitch + 2.0 * np.pi)
-            raw_pitch = min(candidates, key=lambda c: abs(c - prev_pitch))
-
-        singularity_weight = float(np.clip((r_xz - 0.15) / 0.35, 0.0, 1.0))
-        shoulder_pitch = raw_pitch * singularity_weight
-
-    # Elbow interior angle: same as right arm
-    elbow_interior = calculate_angle(shoulder, elbow, wrist)
-    elbow_joint = float(elbow_interior - ELBOW_STRAIGHT_OFFSET)
-
-    return {
-        "left_shoulder_pitch_joint": shoulder_pitch,
-        "left_shoulder_roll_joint": shoulder_roll,
-        "left_shoulder_yaw_joint": 0.0,
-        "left_elbow_joint": elbow_joint,
-        "left_wrist_roll_joint": 0.0,
-    }
+def compute_raw_left_arm_angles(landmarks, prev_pitch=None, waist_yaw=0.0, prev_roll=None):
+    """Compute uncalibrated G1 left-arm joint angles from 3D MediaPipe landmarks."""
+    return _compute_raw_arm_angles_for_side(
+        landmarks, side="left", prev_pitch=prev_pitch, prev_roll=prev_roll, waist_yaw=waist_yaw
+    )
 
 
 # ===================== LEG ANGLE COMPUTATION =====================
@@ -2048,12 +2455,12 @@ def apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=None)
         (
             RIGHT_ARM_JOINTS,
             RIGHT_GRIPPER_JOINTS,
-            ("right_shoulder_yaw_joint", "right_wrist_roll_joint"),
+            ("right_wrist_roll_joint",),
         ),
         (
             LEFT_ARM_JOINTS,
             LEFT_GRIPPER_JOINTS,
-            ("left_shoulder_yaw_joint", "left_wrist_roll_joint"),
+            ("left_wrist_roll_joint",),
         ),
     )
 
@@ -2077,10 +2484,23 @@ def apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=None)
     return targets
 
 
-def map_pose_to_joints(landmarks, joint_ranges, neutral_offsets=None, prev_pitch=None, prev_left_pitch=None, waist_yaw=0.0):
+def map_pose_to_joints(
+    landmarks,
+    joint_ranges,
+    neutral_offsets=None,
+    prev_pitch=None,
+    prev_left_pitch=None,
+    waist_yaw=0.0,
+    prev_roll=None,
+    prev_left_roll=None,
+):
     """Map 3D MediaPipe landmarks to calibrated, joint-limit-clamped G1 right-arm + left-arm targets."""
-    raw_right = compute_raw_arm_angles(landmarks, prev_pitch=prev_pitch, waist_yaw=waist_yaw)
-    raw_left = compute_raw_left_arm_angles(landmarks, prev_pitch=prev_left_pitch, waist_yaw=waist_yaw)
+    raw_right = compute_raw_arm_angles(
+        landmarks, prev_pitch=prev_pitch, waist_yaw=waist_yaw, prev_roll=prev_roll
+    )
+    raw_left = compute_raw_left_arm_angles(
+        landmarks, prev_pitch=prev_left_pitch, waist_yaw=waist_yaw, prev_roll=prev_left_roll
+    )
     raw_angles = {**raw_right, **raw_left}
     return apply_calibration_and_limits(raw_angles, joint_ranges, neutral_offsets=neutral_offsets)
 

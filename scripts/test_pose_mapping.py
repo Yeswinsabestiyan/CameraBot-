@@ -194,16 +194,16 @@ def test_angle_mapping_validation(controller):
     # Mirrored MediaPipe world frame: +x = user right, +y = down, -z = forward toward camera
     s = (0.2, 0.0, 0.0)
 
-    # 1. Natural hanging arm (straight down +y)
+    # 1. Natural hanging arm (straight down +y) -> compensates XML ~+0.089 pitch / +0.036 roll cant
     hang = make_world_landmarks(s, (0.2, 0.28, 0.0), (0.2, 0.54, 0.0))
     t_hang = map_pose_to_joints(hang, jr)
-    assert abs(t_hang["right_shoulder_pitch_joint"]) < 0.05
-    assert abs(t_hang["right_shoulder_roll_joint"]) < 0.05
+    assert abs(t_hang["right_shoulder_pitch_joint"] - 0.089) < 0.05
+    assert abs(t_hang["right_shoulder_roll_joint"] - 0.036) < 0.05
     assert abs(t_hang["right_elbow_joint"] - 1.385) < 0.05
     assert t_hang["right_shoulder_yaw_joint"] == 0.0
     assert t_hang["right_wrist_roll_joint"] == 0.0
 
-    # 2. Forward raise sweep (0 -> 90 -> 130 deg forward toward -z)
+    # 2. Forward raise sweep (0 -> 90 -> 120 deg forward toward -z)
     prev_p = t_hang["right_shoulder_pitch_joint"]
     pitches = []
     for deg in [0, 30, 60, 90, 120]:
@@ -216,7 +216,8 @@ def test_angle_mapping_validation(controller):
         assert t["right_shoulder_yaw_joint"] == 0.0 and t["right_wrist_roll_joint"] == 0.0
     # Monotonically more negative as arm raises forward
     assert all(pitches[i + 1] < pitches[i] - 0.3 for i in range(len(pitches) - 1)), pitches
-    assert abs(pitches[3] - (-np.pi / 2)) < 0.05, f"90 deg forward pitch should be -pi/2, got {pitches[3]}"
+    # Exact G1 canted IK: -1.490 rad pitch (+ -0.249 roll) aligns upper arm directly [+1, 0, 0]
+    assert abs(pitches[3] - (-1.490)) < 0.05, f"90 deg forward pitch should be ~-1.490, got {pitches[3]}"
 
     # 3. Side raise sweep (0 -> 115 deg outward to user right +x)
     rolls = []
@@ -228,12 +229,12 @@ def test_angle_mapping_validation(controller):
         t = map_pose_to_joints(make_world_landmarks(s, e, w), jr, prev_pitch=prev_p)
         prev_p = t["right_shoulder_pitch_joint"]
         rolls.append(t["right_shoulder_roll_joint"])
-        # No +/-180 deg pitch flip during side raise
-        assert abs(t["right_shoulder_pitch_joint"]) < 0.15, (
+        # Smooth pitch compensating +/-16 deg cant without +/-180 deg flips
+        assert abs(t["right_shoulder_pitch_joint"]) < 0.55, (
             f"Unexpected pitch spike at side {deg} deg: {t['right_shoulder_pitch_joint']}"
         )
     assert all(rolls[i + 1] < rolls[i] - 0.1 for i in range(len(rolls) - 1)), rolls
-    assert abs(rolls[2] - (-np.radians(60))) < 0.05
+    assert abs(rolls[2] - (-1.016)) < 0.05
 
     # 4. Partial raise + 90 deg elbow bend
     partial = make_world_landmarks(s, (0.2, 0.20, -0.20), (0.2, 0.0, -0.40))
@@ -346,7 +347,7 @@ def test_recording_and_replay(controller):
         assert frames[2]["tracking_left"] == "TRACKING_LOST"
 
         final_pos = replay(csv_path, speed=1.0, headless=True, settle_sec=2.0)
-        assert abs(final_pos["right"]["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 0.10
+        assert abs(final_pos["right"]["right_shoulder_pitch_joint"] - (-1.490)) < 0.10
         assert abs(final_pos["right"]["right_shoulder_yaw_joint"]) < 0.05
         assert abs(final_pos["right"]["right_wrist_roll_joint"]) < 0.05
         assert abs(final_pos["left"]["left_shoulder_pitch_joint"]) < 0.10  # Left arm at neutral
@@ -461,8 +462,8 @@ def test_bilateral_and_regressions(controller):
     calibrated_right = apply_calibration_and_limits(raw_right_only, jr, neutral_offsets=offsets)
     assert set(RIGHT_ARM_JOINTS + RIGHT_GRIPPER_JOINTS).issubset(calibrated_right.keys())
     assert not any(k in calibrated_right for k in LEFT_ARM_JOINTS + LEFT_GRIPPER_JOINTS)
-    assert abs(calibrated_right["right_shoulder_pitch_joint"] - (-np.pi / 2 + 0.1)) < 0.05
-    assert calibrated_right["right_shoulder_yaw_joint"] == 0.0
+    assert abs(calibrated_right["right_shoulder_pitch_joint"] - (-1.490 + 0.1)) < 0.05
+    assert abs(calibrated_right["right_shoulder_yaw_joint"]) < 1e-6
     assert calibrated_right["right_wrist_roll_joint"] == 0.0
 
     # 2. Bilateral apply_calibration_and_limits and left-arm mapping (positive roll on left side raise)
@@ -478,11 +479,11 @@ def test_bilateral_and_regressions(controller):
     bi_offsets["left_shoulder_roll_joint"] = 0.05
     calibrated_bi = apply_calibration_and_limits(raw_bi, jr, neutral_offsets=bi_offsets)
     assert set(RIGHT_ARM_JOINTS + LEFT_ARM_JOINTS).issubset(calibrated_bi.keys())
-    assert abs(calibrated_bi["left_shoulder_roll_joint"] - (np.radians(60) - 0.05)) < 0.05
+    assert abs(calibrated_bi["left_shoulder_roll_joint"] - (1.016 - 0.05)) < 0.05
 
     bi_mapped = map_pose_to_joints(bi_pose, jr)
-    assert abs(bi_mapped["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 0.05
-    assert abs(bi_mapped["left_shoulder_roll_joint"] - np.radians(60)) < 0.05
+    assert abs(bi_mapped["right_shoulder_pitch_joint"] - (-1.490)) < 0.05
+    assert abs(bi_mapped["left_shoulder_roll_joint"] - 1.016) < 0.05
 
     # 3. left_arm_targets=None must keep natural hanging left arm pose (not 0.0)
     controller.reset_to_standing_pose()
@@ -1976,8 +1977,8 @@ def test_arm_compensation_correctness():
     )
     ref_right = compute_raw_arm_angles(ref_lms, waist_yaw=0.0)
     ref_left = compute_raw_left_arm_angles(ref_lms, waist_yaw=0.0)
-    assert abs(ref_right["right_shoulder_pitch_joint"] - (-np.pi / 2)) < 1e-4
-    assert abs(ref_left["left_shoulder_pitch_joint"] - (-np.pi / 2)) < 1e-4
+    assert abs(ref_right["right_shoulder_pitch_joint"] - (-1.490)) < 0.05
+    assert abs(ref_left["left_shoulder_pitch_joint"] - (-1.490)) < 0.05
 
     # 2. Rotate upper body + arms together by theta = +0.5 rad (LEFT) and -0.5 rad (RIGHT)
     for theta in (0.5, -0.5):
@@ -2624,7 +2625,55 @@ def test_leg_gating_desk_user_and_return_to_standing(controller):
         bt.process_frame(raised, False, False, t); t += 0.033
     assert abs(bt.right.get_targets()["right_hip_pitch_joint"]) < 1e-6, "Lost leg must return to standing"
     assert abs(bt.right.get_targets()["right_knee_joint"]) < 1e-6
-    print("  PASS: Desk/seated user rejected, debounce works, lost leg holds then returns to standing")
+
+    # Realistic standing ankle visibility (0.45) & near-bottom framing (0.98) should pass
+    # while independent rejection diagnostics identify OUT_OF_FRAME / LOW_VIS / NO_POSE cleanly.
+    from g1_common import diagnose_bilateral_leg_tracking
+    realistic_standing = image_lms(0.85, 0.98)
+    for ank_idx in (RIGHT_ANKLE, LEFT_ANKLE):
+        realistic_standing[ank_idx].visibility = 0.45
+    world_realistic = make_full_leg_landmarks(r_vis=0.85, l_vis=0.85)
+    for ank_idx in (RIGHT_ANKLE, LEFT_ANKLE):
+        world_realistic[ank_idx].visibility = 0.45
+    r_diag, l_diag = diagnose_bilateral_leg_tracking(realistic_standing, world_realistic)
+    assert r_diag["valid"] and r_diag["reason"] == "OK", f"Realistic ankle should pass: {r_diag}"
+    assert l_diag["valid"] and l_diag["reason"] == "OK", f"Realistic ankle should pass: {l_diag}"
+
+    # Hide ONLY right ankle out of frame; left leg must remain unaffected
+    partial_oob = image_lms(0.85, 0.93)
+    partial_oob[RIGHT_ANKLE].y = 1.03
+    r_diag2, l_diag2 = diagnose_bilateral_leg_tracking(partial_oob, world_realistic)
+    assert not r_diag2["valid"] and r_diag2["reason"] == "OUT_OF_FRAME(ank)", f"Unexpected: {r_diag2}"
+    assert r_diag2["in_frame_parts"] == (True, True, False)
+    assert l_diag2["valid"] and l_diag2["reason"] == "OK", f"Left leg must remain valid: {l_diag2}"
+
+    # Low ankle visibility must report LOW_VIS reason
+    low_ank = image_lms(0.85, 0.93)
+    low_ank[LEFT_ANKLE].visibility = 0.25
+    r_diag3, l_diag3 = diagnose_bilateral_leg_tracking(low_ank, world_realistic)
+    assert r_diag3["valid"] and not l_diag3["valid"]
+    assert "LOW_VIS(ank=" in l_diag3["reason"], f"Unexpected reason: {l_diag3}"
+
+    # None pose reports NO_POSE
+    r_none, l_none = diagnose_bilateral_leg_tracking(None, None)
+    assert not r_none["valid"] and r_none["reason"] == "NO_POSE"
+    assert not l_none["valid"] and l_none["reason"] == "NO_POSE"
+
+    # Once active, a single dropped frame (<0.5s) does not reset tracking or require a full cold-start streak
+    bt = BilateralLegTracker(controller.joint_ranges)
+    t = 1.0
+    for _ in range(LEG_VALID_FRAMES):
+        bt.process_frame(raised, True, True, t); t += 0.033
+    assert bt.right.tracking_active
+    bt.process_frame(raised, False, True, t); t += 0.033  # 1-frame right blip
+    raised_more = make_full_leg_landmarks(
+        r_hip=(0.1, 0.0, 0.0), r_knee=(0.1, 0.35, -0.20), r_ankle=(0.1, 0.72, -0.20),
+        l_hip=(-0.1, 0.0, 0.0), l_knee=(-0.1, 0.28, -0.28), l_ankle=(-0.1, 0.68, -0.28),
+    )
+    bt.process_frame(raised_more, True, True, t)
+    assert bt.right.tracking_active, "Brief single-frame blip while active must recover immediately"
+
+    print("  PASS: Desk/seated user rejected, debounce & diagnostics work, lost leg holds then returns to standing")
 
 
 def test_leg_mujoco_actuation_no_pelvis_lock(controller):
@@ -2758,7 +2807,7 @@ def test_bilateral_one_euro_arm_and_landmark_filtering(controller):
     r_filt_ids = {id(f) for f in tracker.right.joint_filters.values()}
     l_filt_ids = {id(f) for f in tracker.left.joint_filters.values()}
     assert r_filt_ids.isdisjoint(l_filt_ids)
-    assert len(r_filt_ids) == 3 and len(l_filt_ids) == 3
+    assert len(r_filt_ids) == 4 and len(l_filt_ids) == 4
 
     dt = 1.0 / 30.0
     r_pitches = []
@@ -2961,6 +3010,88 @@ def test_calibration_and_recalibration(controller):
     print("  PASS: Calibration + recalibration zero neutral posture without restart and keep hand calibration separate")
 
 
+def test_full_4dof_ik_accuracy_20_poses(controller):
+    """Accuracy Audit Test 6: Exact 4-DOF IK + active shoulder_yaw matches human 3D arm + forearm (<2.5 deg)."""
+    print("\n=== ACCURACY AUDIT - Test 6: 20-POSE 3D HUMAN VS G1 MUJOCO FK MATCHING ===")
+    from g1_common import map_pose_to_joints, RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST, LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST
+    from pose_to_mujoco import BilateralPoseTracker
+
+    m, d = controller.model, controller.data
+    def r2mp(v):
+        v = np.asarray(v, dtype=float)
+        v /= np.linalg.norm(v)
+        return np.array([-v[1], -v[2], -v[0]], dtype=float)
+
+    poses = [
+        ("Neutral hang", [0, 0, -1], [0, 0, -1], [0, 0, -1], [0, 0, -1]),
+        ("Fwd 45", [1, 0, -1], [1, 0, -1], [1, 0, -1], [1, 0, -1]),
+        ("Fwd 90", [1, 0, 0], [1, 0, 0], [1, 0, 0], [1, 0, 0]),
+        ("Fwd 135", [1, 0, 1], [1, 0, 1], [1, 0, 1], [1, 0, 1]),
+        ("Overhead", [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]),
+        ("Side 45", [0, -1, -1], [0, -1, -1], [0, 1, -1], [0, 1, -1]),
+        ("Side 90 (T-pose)", [0, -1, 0], [0, -1, 0], [0, 1, 0], [0, 1, 0]),
+        ("Side 125", [0, -1, 0.7], [0, -1, 0.7], [0, 1, 0.7], [0, 1, 0.7]),
+        ("Diag Fwd+Side 45", [1, -1, -1], [1, -1, -1], [1, 1, -1], [1, 1, -1]),
+        ("Diag Fwd90+Side45", [1, -1, 0], [1, -1, 0], [1, 1, 0], [1, 1, 0]),
+        ("Down + Forearm Fwd", [0, 0, -1], [1, 0, 0], [0, 0, -1], [1, 0, 0]),
+        ("Down + Forearm Inward", [0, 0, -1], [0, 1, 0], [0, 0, -1], [0, -1, 0]),
+        ("Down + Forearm Outward", [0, 0, -1], [0, -1, 0], [0, 0, -1], [0, 1, 0]),
+        ("Down + Forearm Up+In", [0, 0, -1], [0.3, 0.7, 0.7], [0, 0, -1], [0.3, -0.7, 0.7]),
+        ("Side 90 + Bicep Curl Up", [0, -1, 0], [0, 0, 1], [0, 1, 0], [0, 0, 1]),
+        ("Side 90 + Forearm Fwd", [0, -1, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0]),
+        ("Fwd 90 + Forearm Up", [1, 0, 0], [0, 0, 1], [1, 0, 0], [0, 0, 1]),
+        ("Fwd 90 + Forearm Inward", [1, 0, 0], [0, 1, 0], [1, 0, 0], [0, -1, 0]),
+        ("Inward Cross Chest", [0.5, 0.7, -0.5], [0.3, 0.9, 0.2], [0.5, -0.7, -0.5], [0.3, -0.9, 0.2]),
+        ("Asymmetric R_fwd L_side", [1, 0, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1]),
+    ]
+
+    max_ua = 0.0
+    max_fa = 0.0
+    for label, rua, rfa, lua, lfa in poses:
+        rs = np.array([0.2, 0.0, 0.0]); ls = np.array([-0.2, 0.0, 0.0])
+        hua_r = np.array(rua, dtype=float) / np.linalg.norm(rua)
+        hfa_r = np.array(rfa, dtype=float) / np.linalg.norm(rfa)
+        hua_l = np.array(lua, dtype=float) / np.linalg.norm(lua)
+        hfa_l = np.array(lfa, dtype=float) / np.linalg.norm(lfa)
+        lms = make_bilateral_world_landmarks(
+            rs, rs + 0.28 * r2mp(hua_r), rs + 0.28 * r2mp(hua_r) + 0.26 * r2mp(hfa_r),
+            ls, ls + 0.28 * r2mp(hua_l), ls + 0.28 * r2mp(hua_l) + 0.26 * r2mp(hfa_l),
+        )
+        tgt = map_pose_to_joints(lms, controller.joint_ranges)
+        mujoco.mj_resetData(m, d)
+        for k, v in tgt.items():
+            if k in controller.qpos_indices:
+                d.qpos[controller.qpos_indices[k]] = v
+        mujoco.mj_forward(m, d)
+
+        for side, hua, hfa in (("right", hua_r, hfa_r), ("left", hua_l, hfa_l)):
+            sr = d.xpos[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"{side}_shoulder_roll_link")]
+            el = d.xpos[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"{side}_elbow_link")]
+            wr = d.xpos[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"{side}_dex1_base_link")]
+            gua = (el - sr) / np.linalg.norm(el - sr)
+            gfa = (wr - el) / np.linalg.norm(wr - el)
+            ua_err = float(np.degrees(np.arccos(np.clip(np.dot(hua, gua), -1.0, 1.0))))
+            fa_err = float(np.degrees(np.arccos(np.clip(np.dot(hfa, gfa), -1.0, 1.0))))
+            max_ua = max(max_ua, ua_err)
+            max_fa = max(max_fa, fa_err)
+            assert ua_err < 2.5, f"{label} {side} UA_err={ua_err:.2f} deg >= 2.5 deg"
+            assert fa_err < 1.5, f"{label} {side} FA_err={fa_err:.2f} deg >= 1.5 deg"
+
+    # Also verify ArmTracker actively tracks shoulder_yaw_joint cleanly on asymmetric bent poses
+    tracker = BilateralPoseTracker(controller.joint_ranges)
+    rs = np.array([0.2, 0.0, 0.0]); ls = np.array([-0.2, 0.0, 0.0])
+    inward_lms = make_bilateral_world_landmarks(
+        rs, rs + 0.28 * r2mp([0, 0, -1]), rs + 0.28 * r2mp([0, 0, -1]) + 0.26 * r2mp([0, 1, 0]),
+        ls, ls + 0.28 * r2mp([0, 1, 0]), ls + 0.28 * r2mp([0, 1, 0]) + 0.26 * r2mp([0, 0, 1]),
+        visibility=0.95,
+    )
+    for k in range(35):
+        tracker.process_frame(inward_lms, True, True, 1.0 + k * 0.033)
+    assert tracker.right.smoothed["right_shoulder_yaw_joint"] > 1.2
+    assert tracker.left.smoothed["left_shoulder_yaw_joint"] > 1.2
+    print(f"  PASS: 20-pose 3D FK max_UA={max_ua:.2f} deg, max_FA={max_fa:.2f} deg; active shoulder_yaw verified")
+
+
 def main():
     controller = test_model_validation()
     test_physics_validation(controller)
@@ -3017,6 +3148,7 @@ def main():
     test_pose_model_selection_and_loading()
     test_hand_every_second_frame_with_stale_expiry()
     test_calibration_and_recalibration(controller)
+    test_full_4dof_ik_accuracy_20_poses(controller)
     print("\n=== ALL PART 1, STAGE 2, STAGE 3, STAGE 4.1 & ACCURACY AUTOMATED VALIDATIONS PASSED ===")
 
 

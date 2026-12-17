@@ -139,11 +139,13 @@ Controls: `W/S`, `A/D`, `Q/E`, `Z/X`, `C/V`, `B`/`N` (right gripper open/close),
 ## 9. Camera Placement & How to Launch Webcam Tracking
 
 ### Recommended Camera Placement
-For accurate, low-jitter MediaPipe pose and hand tracking:
+For accurate, low-jitter MediaPipe pose, hand, and leg tracking:
 - **Camera angle:** Place the camera **directly in front** of the user (avoid side-facing or rear-facing camera positions).
-- **Height:** Position the camera at approximately **chest height**.
-- **Distance:** Stand **1.5–2 metres** back from the camera.
-- **Framing:** Keep your **shoulders, hips, and both arms** clearly visible inside the frame.
+- **Height:** Position the camera at approximately **chest height** (or mid-torso if tracking full-body standing motion).
+- **Distance & framing (upper body vs full-body legs):**
+  - **Upper-body & hands (`1.5–2.0 m`):** Keep your **shoulders, hips, and both arms** clearly visible inside the frame.
+  - **Full-body including leg tracking (`2.0–2.5 m`):** Stand far enough back that **shoulders, hips, knees, and ankles** of the tracked leg(s) are all completely inside the camera image (`~2%` inset from frame edges, wearing visible contrasting footwear/clothing and good floor lighting).
+  - **Seated / desk safety:** If ankles are cropped below the image edge or visibility is too low, CameraBot intentionally keeps legs in the safe standing pose and shows the exact rejection reason per leg on the HUD (`OUT_OF_FRAME(ank)`, `LOW_VIS(...)`, `BAD_3D_VEC`, or `NO_POSE`).
 - **Line of sight:** Avoid furniture, overlapping objects, or body parts blocking landmarks (such as elbows or wrists behind the torso).
 
 ### Launching Webcam Tracking and MuJoCo Control
