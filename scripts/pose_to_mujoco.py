@@ -113,7 +113,9 @@ from g1_common import (  # noqa: E402
     ARM_ONE_EURO_MIN_CUTOFF,
     ARM_ONE_EURO_BETA,
     ARM_ONE_EURO_D_CUTOFF,
-    _IK_AVAILABLE,
+    LEG_RETURN_DELAY_SEC,
+    LEG_RETURN_SPEED,
+    get_ik_leg_proportions,
 )
 
 # ===================== IK LEG TRACKER =====================
@@ -197,6 +199,11 @@ class IKLegTracker:
             self.prev_time = now
             self.last_valid_time = now
 
+            if raw_angles:
+                for j in self.all_joints:
+                    if j in raw_angles and np.isfinite(raw_angles[j]):
+                        self.last_raw[j] = float(raw_angles[j])
+
             if self.was_tracking_lost:
                 self.was_tracking_lost = False
                 self.resume_counter = 0
@@ -231,8 +238,20 @@ class IKLegTracker:
                 self.smoothed[name] = float(candidate)
 
         else:
-            # Hold last valid target; transition to TRACKING LOST after grace period
+            # Hold last valid target; transition to TRACKING LOST and ease back to standing after delay
             self.check_timeout(now, timeout_sec=0.5)
+            self._return_to_standing_if_lost(now, call_dt)
+
+    def _return_to_standing_if_lost(self, now, dt):
+        """After prolonged loss (> LEG_RETURN_DELAY_SEC), ease active leg back to standing neutral."""
+        if self.tracking_active or self.last_valid_time <= 0.0:
+            return
+        if now - self.last_valid_time <= LEG_RETURN_DELAY_SEC:
+            return
+        step = LEG_RETURN_SPEED * dt
+        for name in self.all_joints:
+            cur = self.smoothed[name]
+            self.smoothed[name] = float(cur - np.sign(cur) * min(abs(cur), step))
 
     def check_timeout(self, now, timeout_sec=0.5):
         """Check if tracking has timed out and transition to hold state."""
@@ -285,39 +304,21 @@ class BilateralIKLegTracker:
         raw_left = {}
 
         if has_right or has_left:
-            # Use IK mapping - returns targets and updates solvers
+            # Solve IK for valid legs only; avoid double-EMA so IKLegTracker manages ramp/rate-limiting cleanly
             mapped, self._ik_solvers = map_legs_to_joints_ik(
                 world_landmarks,
                 self.joint_ranges,
                 waist_yaw=waist_yaw,
                 ik_solvers=self._ik_solvers,
                 calibration_data=calibration_data,
+                valid_right=has_right,
+                valid_left=has_left,
+                apply_smoothing=False,
             )
-            # For CSV logging, store raw landmark positions as "raw" angles
-            if has_right:
-                raw_right = {
-                    "right_hip_x": world_landmarks[RIGHT_HIP].x,
-                    "right_hip_y": world_landmarks[RIGHT_HIP].y,
-                    "right_hip_z": world_landmarks[RIGHT_HIP].z,
-                    "right_knee_x": world_landmarks[RIGHT_KNEE].x,
-                    "right_knee_y": world_landmarks[RIGHT_KNEE].y,
-                    "right_knee_z": world_landmarks[RIGHT_KNEE].z,
-                    "right_ankle_x": world_landmarks[RIGHT_ANKLE].x,
-                    "right_ankle_y": world_landmarks[RIGHT_ANKLE].y,
-                    "right_ankle_z": world_landmarks[RIGHT_ANKLE].z,
-                }
-            if has_left:
-                raw_left = {
-                    "left_hip_x": world_landmarks[LEFT_HIP].x,
-                    "left_hip_y": world_landmarks[LEFT_HIP].y,
-                    "left_hip_z": world_landmarks[LEFT_HIP].z,
-                    "left_knee_x": world_landmarks[LEFT_KNEE].x,
-                    "left_knee_y": world_landmarks[LEFT_KNEE].y,
-                    "left_knee_z": world_landmarks[LEFT_KNEE].z,
-                    "left_ankle_x": world_landmarks[LEFT_ANKLE].x,
-                    "left_ankle_y": world_landmarks[LEFT_ANKLE].y,
-                    "left_ankle_z": world_landmarks[LEFT_ANKLE].z,
-                }
+            if has_right and mapped:
+                raw_right = {j: mapped[j] for j in RIGHT_LEG_JOINTS if j in mapped}
+            if has_left and mapped:
+                raw_left = {j: mapped[j] for j in LEFT_LEG_JOINTS if j in mapped}
 
         # Extract right and left targets from mapped
         right_targets = {}
@@ -330,13 +331,27 @@ class BilateralIKLegTracker:
                 if name in mapped:
                     left_targets[name] = mapped[name]
 
-        self.right.update(has_right, right_targets, raw_right, now, waist_yaw)
-        self.left.update(has_left, left_targets, raw_left, now, waist_yaw)
+        self.right.update(has_right, right_targets if has_right else None, raw_right, now, waist_yaw)
+        self.left.update(has_left, left_targets if has_left else None, raw_left, now, waist_yaw)
 
     def check_timeouts(self, now, timeout_sec=0.5):
         r_timed_out = self.right.check_timeout(now, timeout_sec=timeout_sec)
         l_timed_out = self.left.check_timeout(now, timeout_sec=timeout_sec)
         return r_timed_out, l_timed_out
+
+    def update_calibration(self, calibration_data):
+        """Apply updated IK proportions to existing solvers and ramp smoothly without jumping."""
+        if self._ik_solvers is not None and calibration_data is not None:
+            right_solver, left_solver = self._ik_solvers
+            if right_solver is not None:
+                right_solver.update_proportions(get_ik_leg_proportions(calibration_data, "right"), preserve_state=True)
+                right_solver.smoothed_angles = dict(self.right.smoothed)
+            if left_solver is not None:
+                left_solver.update_proportions(get_ik_leg_proportions(calibration_data, "left"), preserve_state=True)
+                left_solver.smoothed_angles = dict(self.left.smoothed)
+        # Re-ramp smoothing slightly so updated scale blends smoothly with zero step jump
+        self.right.resume_counter = 0
+        self.left.resume_counter = 0
 
     def reset_for_calibration(self):
         self.right.reset()
@@ -1592,6 +1607,9 @@ def main(record_on_start=False, pose_model=None, leg_mode="direct", enable_waist
         print("\n[WAIST CALIBRATION] Stand naturally facing camera. Waiting for a valid visible pose...")
 
     def start_leg_calibration():
+        if current_leg_mode == "ik":
+            start_ik_leg_calibration()
+            return
         nonlocal leg_calibration_requested, leg_calibration_deadline
         leg_calibration_requested = True
         leg_calibration_deadline = time.perf_counter() + CALIBRATION_TIMEOUT_SEC
@@ -2565,36 +2583,50 @@ def main(record_on_start=False, pose_model=None, leg_mode="direct", enable_waist
                         hud_state["waist_calibrating"] = False
 
                 # Handle leg calibration capture when visible
-                if leg_calibration_requested and (valid_right_leg or valid_left_leg):
+                if leg_calibration_requested and (valid_right_leg or valid_left_leg) and world_landmarks is not None:
                     if current_leg_mode == "ik":
-                        # IK leg calibration - captures limb proportions
-                        leg_calibration = compute_ik_leg_calibration_offsets(world_landmarks, waist_yaw=0.0)
-                        if save_ik_leg_calibration(leg_calibration):
-                            print(f"[IK LEG CALIBRATION] Success! Limb proportions captured.")
+                        # IK leg calibration - captures limb proportions safely for visible leg(s)
+                        try:
+                            new_ik_cal = compute_ik_leg_calibration_offsets(
+                                world_landmarks,
+                                waist_yaw=0.0,
+                                existing_calibration=leg_calibration,
+                                valid_right=valid_right_leg,
+                                valid_left=valid_left_leg,
+                            )
+                            if save_ik_leg_calibration(new_ik_cal):
+                                leg_calibration = new_ik_cal
+                                leg_tracker.update_calibration(leg_calibration)
+                                cal_sides = "+".join(
+                                    s for s, v in (("R", valid_right_leg), ("L", valid_left_leg)) if v
+                                )
+                                print(f"\n[IK LEG CALIBRATION] Success! Limb proportions captured ({cal_sides}).")
+                                with hud_lock:
+                                    hud_state["leg_cal_hud"] = f"IK LEG CAL SAVED: proportions ({cal_sides})"
+                                    hud_state["leg_cal_until"] = now + 2.5
+                            else:
+                                print("\n[IK LEG CALIBRATION] Failed to write calibration file.")
+                                with hud_lock:
+                                    hud_state["leg_cal_hud"] = "IK LEG CAL FAILED: write error"
+                                    hud_state["leg_cal_until"] = now + 2.5
+                        except Exception as exc:
+                            print(f"\n[IK LEG CALIBRATION] Failed: {exc}")
                             with hud_lock:
-                                hud_state["leg_cal_hud"] = "IK LEG CAL SAVED: limb proportions captured"
-                                hud_state["leg_cal_until"] = now + 2.5
-                        else:
-                            print("[IK LEG CALIBRATION] Failed to write calibration file.")
-                            with hud_lock:
-                                hud_state["leg_cal_hud"] = "IK LEG CAL FAILED: write error"
+                                hud_state["leg_cal_hud"] = "IK LEG CAL FAILED: invalid pose"
                                 hud_state["leg_cal_until"] = now + 2.5
                     else:
                         # Direct mode leg calibration - captures neutral offsets
                         leg_calibration = compute_leg_calibration_offsets(world_landmarks, waist_yaw=0.0)
                         if save_leg_calibration(leg_calibration):
-                            print(f"[LEG CALIBRATION] Success! Neutral leg pose calibrated.")
+                            print("\n[LEG CALIBRATION] Success! Neutral leg pose calibrated.")
                             with hud_lock:
                                 hud_state["leg_cal_hud"] = "LEG CAL SAVED: neutral pose captured"
                                 hud_state["leg_cal_until"] = now + 2.5
                         else:
-                            print("[LEG CALIBRATION] Failed to write calibration file.")
+                            print("\n[LEG CALIBRATION] Failed to write calibration file.")
                             with hud_lock:
                                 hud_state["leg_cal_hud"] = "LEG CAL FAILED: write error"
                                 hud_state["leg_cal_until"] = now + 2.5
-                    leg_calibration_requested = False
-                    with hud_lock:
-                        hud_state["leg_calibrating"] = False
                     leg_calibration_requested = False
                     with hud_lock:
                         hud_state["leg_calibrating"] = False
@@ -2683,22 +2715,13 @@ def main(record_on_start=False, pose_model=None, leg_mode="direct", enable_waist
                     hud_state["l_ankle_pitch_deg"] = np.degrees(left_leg_targets.get("left_ankle_pitch_joint", 0.0))
                     hud_state["l_ankle_roll_deg"] = np.degrees(left_leg_targets.get("left_ankle_roll_joint", 0.0))
 
-                    # Raw angles (only available in direct mode; IK mode uses landmark positions)
-                    if current_leg_mode == "direct":
-                        hud_state["r_raw_hip_pitch_deg"] = np.degrees(leg_tracker.right.last_raw.get("right_hip_pitch_joint", 0.0))
-                        hud_state["r_raw_hip_roll_deg"] = np.degrees(leg_tracker.right.last_raw.get("right_hip_roll_joint", 0.0))
-                        hud_state["r_raw_knee_deg"] = np.degrees(leg_tracker.right.last_raw.get("right_knee_joint", 0.0))
-                        hud_state["l_raw_hip_pitch_deg"] = np.degrees(leg_tracker.left.last_raw.get("left_hip_pitch_joint", 0.0))
-                        hud_state["l_raw_hip_roll_deg"] = np.degrees(leg_tracker.left.last_raw.get("left_hip_roll_joint", 0.0))
-                        hud_state["l_raw_knee_deg"] = np.degrees(leg_tracker.left.last_raw.get("left_knee_joint", 0.0))
-                    else:
-                        # IK mode: raw landmarks not directly comparable to joint angles
-                        hud_state["r_raw_hip_pitch_deg"] = 0.0
-                        hud_state["r_raw_hip_roll_deg"] = 0.0
-                        hud_state["r_raw_knee_deg"] = 0.0
-                        hud_state["l_raw_hip_pitch_deg"] = 0.0
-                        hud_state["l_raw_hip_roll_deg"] = 0.0
-                        hud_state["l_raw_knee_deg"] = 0.0
+                    # Raw angles (computed directly in direct mode or pre-smoothing IK solution in IK mode)
+                    hud_state["r_raw_hip_pitch_deg"] = np.degrees(leg_tracker.right.last_raw.get("right_hip_pitch_joint", 0.0))
+                    hud_state["r_raw_hip_roll_deg"] = np.degrees(leg_tracker.right.last_raw.get("right_hip_roll_joint", 0.0))
+                    hud_state["r_raw_knee_deg"] = np.degrees(leg_tracker.right.last_raw.get("right_knee_joint", 0.0))
+                    hud_state["l_raw_hip_pitch_deg"] = np.degrees(leg_tracker.left.last_raw.get("left_hip_pitch_joint", 0.0))
+                    hud_state["l_raw_hip_roll_deg"] = np.degrees(leg_tracker.left.last_raw.get("left_hip_roll_joint", 0.0))
+                    hud_state["l_raw_knee_deg"] = np.degrees(leg_tracker.left.last_raw.get("left_knee_joint", 0.0))
 
                     # Actual and control values (all 6 joints for IK mode)
                     hud_state["r_act_hip_pitch_deg"] = np.degrees(float(controller.data.qpos[controller.qpos_indices["right_hip_pitch_joint"]]))

@@ -65,8 +65,10 @@ HIP_PITCH_POS_LEFT = L_HIP_PITCH_POS.copy()
 HIP_PITCH_POS_RIGHT = R_HIP_PITCH_POS.copy()
 
 # Effective link lengths
-HIP_TO_KNEE_LEN = np.linalg.norm(L_KNEE_POS - L_HIP_PITCH_POS)      # ~0.381m
-KNEE_TO_ANKLE_LEN = np.linalg.norm(L_ANKLE_ROLL_POS - L_KNEE_POS)   # ~0.318m
+HIP_TO_KNEE_LEN = float(np.linalg.norm(L_KNEE_POS - L_HIP_PITCH_POS))      # ~0.341m
+KNEE_TO_ANKLE_LEN = float(np.linalg.norm(L_ANKLE_ROLL_POS - L_KNEE_POS))   # ~0.318m
+MIN_LEG_SEGMENT_LEN = 0.05
+MAX_LEG_SEGMENT_LEN = 1.50
 
 
 @dataclass
@@ -270,130 +272,152 @@ def forward_kinematics_leg_full(joint_angles: Dict[str, float], side: str) -> Di
 
 # ===================== NUMERICAL IK (Jacobian Transpose) =====================
 
+def _validate_proportions(proportions: Optional[LegProportions], side: str) -> LegProportions:
+    """Return valid LegProportions, falling back safely to G1 defaults if missing or malformed."""
+    defaults = LegProportions.from_defaults(side)
+    if proportions is None:
+        return defaults
+    try:
+        htk = float(proportions.hip_to_knee)
+        kta = float(proportions.knee_to_ankle)
+        hy = float(proportions.hip_offset_y)
+        hz = float(proportions.hip_offset_z)
+    except (TypeError, ValueError, AttributeError):
+        return defaults
+    if (not np.isfinite(htk) or not np.isfinite(kta) or not np.isfinite(hy) or not np.isfinite(hz)
+            or htk < MIN_LEG_SEGMENT_LEN or htk > MAX_LEG_SEGMENT_LEN
+            or kta < MIN_LEG_SEGMENT_LEN or kta > MAX_LEG_SEGMENT_LEN):
+        return defaults
+    return LegProportions(hip_to_knee=htk, knee_to_ankle=kta, hip_offset_y=abs(hy), hip_offset_z=hz)
+
+
+def _are_finite_3d(*pts) -> bool:
+    for pt in pts:
+        if pt is None:
+            return False
+        arr = np.asarray(pt, dtype=float)
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+            return False
+    return True
+
+
 def solve_leg_ik_numerical(
     target_foot_pos: np.ndarray,
     target_knee_pos: Optional[np.ndarray] = None,
     proportions: LegProportions = None,
     side: str = "right",
     initial_guess: Optional[Dict[str, float]] = None,
-    max_iterations: int = 50,
+    max_iterations: int = 60,
     tolerance: float = 1e-4,
+    hip_pitch_limit: float = LEG_HIP_PITCH_LIMIT,
+    hip_roll_limit: float = LEG_HIP_ROLL_LIMIT,
+    knee_limit: float = LEG_KNEE_LIMIT,
 ) -> Dict[str, float]:
     """
-    Solve IK using numerical optimization (Jacobian transpose method).
-    Fast, accurate, and handles the exact robot geometry.
+    Solve 6-DOF leg IK using Damped Least Squares (Levenberg-Marquardt) over exact MJCF FK.
+    Robust near neutral (knee=0), handles unreachable targets smoothly, and enforces joint limits.
     """
     joint_names = RIGHT_LEG_JOINTS if side == "right" else LEFT_LEG_JOINTS
 
-    # Initial guess
+    neutral_q = np.array([
+        LEG_NEUTRAL_HIP_PITCH, LEG_NEUTRAL_HIP_ROLL, LEG_NEUTRAL_HIP_YAW,
+        LEG_NEUTRAL_KNEE, LEG_NEUTRAL_ANKLE_PITCH, LEG_NEUTRAL_ANKLE_ROLL,
+    ], dtype=float)
+
+    # Joint limits (match runtime tracking limits + MJCF safety)
+    q_min = np.array([-hip_pitch_limit, -hip_roll_limit, -0.5, 0.0, -0.5, -0.2], dtype=float)
+    q_max = np.array([hip_pitch_limit, hip_roll_limit, 0.5, knee_limit, 0.5, 0.2], dtype=float)
+
     if initial_guess is None:
-        q = np.array([LEG_NEUTRAL_HIP_PITCH, LEG_NEUTRAL_HIP_ROLL, LEG_NEUTRAL_HIP_YAW,
-                      LEG_NEUTRAL_KNEE, LEG_NEUTRAL_ANKLE_PITCH, LEG_NEUTRAL_ANKLE_ROLL])
+        q = neutral_q.copy()
     else:
-        q = np.array([initial_guess.get(n, 0.0) for n in joint_names])
+        q_list = []
+        for i, n in enumerate(joint_names):
+            v = initial_guess.get(n, neutral_q[i])
+            q_list.append(float(v) if (v is not None and np.isfinite(v)) else neutral_q[i])
+        q = np.clip(np.array(q_list, dtype=float), q_min, q_max)
 
-    # Joint limits
-    limits = {
-        "hip_pitch": (-LEG_HIP_PITCH_LIMIT, LEG_HIP_PITCH_LIMIT),
-        "hip_roll": (-LEG_HIP_ROLL_LIMIT, LEG_HIP_ROLL_LIMIT),
-        "hip_yaw": (-0.5, 0.5),  # Conservative
-        "knee": (0.0, LEG_KNEE_LIMIT),
-        "ankle_pitch": (-0.5, 0.5),
-        "ankle_roll": (-0.2, 0.2),
-    }
-    q_min = np.array([limits["hip_pitch"][0], limits["hip_roll"][0], limits["hip_yaw"][0],
-                      limits["knee"][0], limits["ankle_pitch"][0], limits["ankle_roll"][0]])
-    q_max = np.array([limits["hip_pitch"][1], limits["hip_roll"][1], limits["hip_yaw"][1],
-                      limits["knee"][1], limits["ankle_pitch"][1], limits["ankle_roll"][1]])
+    if not _are_finite_3d(target_foot_pos):
+        return {joint_names[i]: float(q[i]) for i in range(6)}
 
-    # Weights for different objectives
-    w_pos = 1.0        # Foot position weight
-    w_knee = 0.1       # Knee position hint weight
-    w_posture = 0.01   # Posture regularization (prefer neutral)
-    w_limits = 10.0    # Joint limit avoidance
+    target_foot = np.asarray(target_foot_pos, dtype=float)
+    use_knee_hint = _are_finite_3d(target_knee_pos)
+    target_knee = np.asarray(target_knee_pos, dtype=float) if use_knee_hint else None
 
-    neutral_q = np.array([LEG_NEUTRAL_HIP_PITCH, LEG_NEUTRAL_HIP_ROLL, LEG_NEUTRAL_HIP_YAW,
-                          LEG_NEUTRAL_KNEE, LEG_NEUTRAL_ANKLE_PITCH, LEG_NEUTRAL_ANKLE_ROLL])
+    # Task & nullspace regularization parameters
+    knee_weight = 0.25 if use_knee_hint else 0.0
+    damping = 0.05
+    # Higher nullspace stiffness on poorly-observable DOFs (hip_yaw, ankle_pitch, ankle_roll)
+    # and zero drag on primary tracking DOFs (hip_pitch, hip_roll, knee)
+    posture_gain = np.array([0.0, 0.0, 0.15, 0.0, 0.20, 0.35], dtype=float)
+    eps = 1e-6
+    foot_key = f"{side}_ankle_roll_joint"
+    knee_key = f"{side}_knee_joint"
 
-    for iteration in range(max_iterations):
-        # Current foot position
-        current_angles = {joint_names[i]: q[i] for i in range(6)}
-        current_foot = forward_kinematics_leg(current_angles, side)
+    def _run_dls(q_start):
+        q_cur = np.clip(q_start.copy(), q_min, q_max)
+        for _ in range(max_iterations):
+            current_angles = {joint_names[i]: q_cur[i] for i in range(6)}
+            current_full = forward_kinematics_leg_full(current_angles, side)
+            current_foot = current_full[foot_key]
+            pos_error = target_foot - current_foot
 
-        # Position error
-        pos_error = target_foot_pos - current_foot
-        pos_error_norm = np.linalg.norm(pos_error)
+            if float(np.linalg.norm(pos_error)) < tolerance:
+                if not use_knee_hint or float(np.linalg.norm(target_knee - current_full[knee_key])) < 0.02:
+                    break
 
-        if pos_error_norm < tolerance:
-            break
-
-        # Compute Jacobian numerically
-        eps = 1e-6
-        J = np.zeros((3, 6))
-        for i in range(6):
-            q_plus = q.copy()
-            q_plus[i] += eps
-            angles_plus = {joint_names[j]: q_plus[j] for j in range(6)}
-            foot_plus = forward_kinematics_leg(angles_plus, side)
-            J[:, i] = (foot_plus - current_foot) / eps
-
-        # Jacobian transpose update
-        dq = J.T @ pos_error * w_pos
-
-        # Add knee position hint if provided
-        if target_knee_pos is not None:
-            current_knee = forward_kinematics_leg_full(current_angles, side)[f"{side}_knee_joint"]
-            knee_error = target_knee_pos - current_knee
-            knee_error_norm = np.linalg.norm(knee_error)
-
-            if knee_error_norm > 1e-6:
-                # Jacobian for knee position
-                J_knee = np.zeros((3, 6))
+            if use_knee_hint:
+                knee_error = target_knee - current_full[knee_key]
+                e_vec = np.concatenate([pos_error, knee_weight * knee_error])
+                J = np.zeros((6, 6), dtype=float)
+                current_knee = current_full[knee_key]
                 for i in range(6):
-                    q_plus = q.copy()
+                    q_plus = q_cur.copy()
                     q_plus[i] += eps
                     angles_plus = {joint_names[j]: q_plus[j] for j in range(6)}
-                    knee_plus = forward_kinematics_leg_full(angles_plus, side)[f"{side}_knee_joint"]
-                    J_knee[:, i] = (knee_plus - current_knee) / eps
-                dq += J_knee.T @ knee_error * w_knee
+                    plus_full = forward_kinematics_leg_full(angles_plus, side)
+                    J[0:3, i] = (plus_full[foot_key] - current_foot) / eps
+                    J[3:6, i] = knee_weight * (plus_full[knee_key] - current_knee) / eps
+            else:
+                e_vec = pos_error
+                J = np.zeros((3, 6), dtype=float)
+                for i in range(6):
+                    q_plus = q_cur.copy()
+                    q_plus[i] += eps
+                    angles_plus = {joint_names[j]: q_plus[j] for j in range(6)}
+                    foot_plus = forward_kinematics_leg(angles_plus, side)
+                    J[:, i] = (foot_plus - current_foot) / eps
 
-        # Posture regularization (pull toward neutral)
-        dq -= (q - neutral_q) * w_posture
+            A = J.T @ J + (damping ** 2) * np.eye(6) + np.diag(posture_gain)
+            b = J.T @ e_vec - posture_gain * (q_cur - neutral_q)
+            dq = np.linalg.solve(A, b)
 
-        # Joint limit avoidance (soft constraints)
-        for i in range(6):
-            # Distance to limits
-            dist_min = (q[i] - q_min[i]) / (q_max[i] - q_min[i])
-            dist_max = (q_max[i] - q[i]) / (q_max[i] - q_min[i])
+            max_step = 0.25
+            dq_norm = float(np.linalg.norm(dq))
+            if dq_norm > max_step:
+                dq = dq * (max_step / dq_norm)
 
-            if dist_min < 0.1:
-                dq[i] += w_limits * (0.1 - dist_min) * 10.0
-            if dist_max < 0.1:
-                dq[i] -= w_limits * (0.1 - dist_max) * 10.0
+            q_new = np.clip(q_cur + dq, q_min, q_max)
+            if float(np.linalg.norm(q_new - q_cur)) < 1e-6:
+                q_cur = q_new
+                break
+            q_cur = q_new
 
-        # Step size control
-        step_size = 0.5
-        max_step = 0.2
-        dq_norm = np.linalg.norm(dq)
-        if dq_norm > max_step:
-            dq = dq * (max_step / dq_norm)
+        final_angles = {joint_names[i]: float(q_cur[i]) for i in range(6)}
+        final_err = float(np.linalg.norm(target_foot - forward_kinematics_leg(final_angles, side)))
+        return q_cur, final_err
 
-        q_new = q + dq * step_size
+    q_best, best_err = _run_dls(q)
 
-        # Clamp to limits
-        q_new = np.clip(q_new, q_min, q_max)
+    # Escape straight-leg singularity (knee == 0) when target lies closer to hip than full reach
+    if best_err > 0.015:
+        q_flex = np.array([-0.45, 0.0, 0.0, 0.85, 0.0, 0.0], dtype=float)
+        q_cand, cand_err = _run_dls(q_flex)
+        if cand_err + 1e-4 < best_err:
+            q_best, best_err = q_cand, cand_err
 
-        # Check for convergence
-        if np.linalg.norm(q_new - q) < 1e-6:
-            q = q_new
-            break
-
-        q = q_new
-
-    # Final clamp
-    q = np.clip(q, q_min, q_max)
-
-    return {joint_names[i]: float(q[i]) for i in range(6)}
+    q_best = np.clip(q_best, q_min, q_max)
+    return {joint_names[i]: float(q_best[i]) for i in range(6)}
 
 
 # ===================== HIGH-LEVEL IK INTERFACE =====================
@@ -413,7 +437,7 @@ class LegIKSolver:
         knee_limit: float = LEG_KNEE_LIMIT,
     ):
         self.side = side
-        self.proportions = proportions or LegProportions.from_defaults(side)
+        self.proportions = _validate_proportions(proportions, side)
         self.hip_pitch_limit = hip_pitch_limit
         self.hip_roll_limit = hip_roll_limit
         self.knee_limit = knee_limit
@@ -434,6 +458,43 @@ class LegIKSolver:
             f"{side}_ankle_roll_joint": LEG_NEUTRAL_ANKLE_ROLL,
         }
         self.smoothed_angles = dict(self.neutral_angles)
+        self.last_raw_angles = dict(self.neutral_angles)
+
+    def update_proportions(self, proportions: Optional[LegProportions], preserve_state: bool = True):
+        """Update calibrated leg proportions safely without resetting smoothed pose."""
+        self.proportions = _validate_proportions(proportions, self.side)
+        if not preserve_state:
+            self.reset()
+
+    def _map_landmarks_to_robot_targets(
+        self,
+        hip_pos_mp: np.ndarray,
+        knee_pos_mp: np.ndarray,
+        ankle_pos_mp: np.ndarray,
+        waist_yaw: float = 0.0,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Scale human hip->knee->ankle vectors from calibrated human proportions into G1 leg frame."""
+        if not _are_finite_3d(hip_pos_mp, knee_pos_mp, ankle_pos_mp):
+            return None
+
+        wy = float(waist_yaw) if (waist_yaw is not None and np.isfinite(waist_yaw)) else 0.0
+        hip_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(hip_pos_mp), wy)
+        knee_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(knee_pos_mp), wy)
+        ankle_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(ankle_pos_mp), wy)
+
+        v_thigh_human = knee_r - hip_r
+        v_shank_human = ankle_r - knee_r
+        if float(np.linalg.norm(v_thigh_human)) < 1e-4 or float(np.linalg.norm(v_shank_human)) < 1e-4:
+            return None
+
+        props = _validate_proportions(self.proportions, self.side)
+        thigh_scale = HIP_TO_KNEE_LEN / props.hip_to_knee
+        shank_scale = KNEE_TO_ANKLE_LEN / props.knee_to_ankle
+
+        g1_hip = self.proportions.get_hip_pos(self.side)
+        target_knee = g1_hip + v_thigh_human * thigh_scale
+        target_foot = target_knee + v_shank_human * shank_scale
+        return target_foot, target_knee
 
     def compute_targets(
         self,
@@ -442,36 +503,54 @@ class LegIKSolver:
         ankle_pos_mp: np.ndarray,
         waist_yaw: float = 0.0,
         dt: float = 1/30,
+        apply_smoothing: bool = True,
     ) -> Dict[str, float]:
         """
-        Compute IK targets from MediaPipe landmarks.
+        Compute IK targets from MediaPipe landmarks scaled by calibrated LegProportions.
         """
-        # Transform landmarks to robot frame with waist yaw compensation
-        hip_robot = apply_waist_yaw_compensation(mediapipe_to_robot_point(hip_pos_mp), waist_yaw)
-        knee_robot = apply_waist_yaw_compensation(mediapipe_to_robot_point(knee_pos_mp), waist_yaw)
-        ankle_robot = apply_waist_yaw_compensation(mediapipe_to_robot_point(ankle_pos_mp), waist_yaw)
+        mapped_targets = self._map_landmarks_to_robot_targets(
+            hip_pos_mp, knee_pos_mp, ankle_pos_mp, waist_yaw=waist_yaw
+        )
+        if mapped_targets is None:
+            return dict(self.smoothed_angles)
 
-        # Target foot position is ankle position
-        target_foot = ankle_robot
-
-        # Target knee position from MediaPipe (provides redundancy resolution hint)
-        target_knee = knee_robot
-
-        # Use previous smoothed angles as initial guess for faster convergence
+        target_foot, target_knee = mapped_targets
         initial_guess = self.smoothed_angles.copy() if self.smoothed_angles else None
 
-        # Solve IK numerically
         raw_angles = solve_leg_ik_numerical(
             target_foot_pos=target_foot,
             target_knee_pos=target_knee,
+            proportions=self.proportions,
             side=self.side,
             initial_guess=initial_guess,
+            hip_pitch_limit=self.hip_pitch_limit,
+            hip_roll_limit=self.hip_roll_limit,
+            knee_limit=self.knee_limit,
         )
+        self.last_raw_angles = dict(raw_angles)
 
-        # Apply smoothing and rate limiting
-        smoothed = self._smooth_and_limit(raw_angles, dt)
+        if not apply_smoothing:
+            # Update warm-start seed while leaving outer tracker to handle EMA/ramp/rate limiting
+            self.smoothed_angles = self._clamp_only(raw_angles)
+            return dict(self.smoothed_angles)
 
-        return smoothed
+        return self._smooth_and_limit(raw_angles, dt)
+
+    def _clamp_only(self, raw_angles: Dict[str, float]) -> Dict[str, float]:
+        joint_names = RIGHT_LEG_JOINTS if self.side == "right" else LEFT_LEG_JOINTS
+        clamped = {}
+        for name in joint_names:
+            val = float(raw_angles.get(name, self.neutral_angles[name]))
+            if not np.isfinite(val):
+                val = self.neutral_angles[name]
+            if "hip_pitch" in name:
+                val = float(np.clip(val, -self.hip_pitch_limit, self.hip_pitch_limit))
+            elif "hip_roll" in name:
+                val = float(np.clip(val, -self.hip_roll_limit, self.hip_roll_limit))
+            elif "knee" in name:
+                val = float(np.clip(val, 0.0, self.knee_limit))
+            clamped[name] = val
+        return clamped
 
     def _smooth_and_limit(self, raw_angles: Dict[str, float], dt: float) -> Dict[str, float]:
         """Apply EMA smoothing and rate limiting."""
@@ -522,15 +601,26 @@ def estimate_leg_proportions_from_landmarks(
 ) -> LegProportions:
     """
     Estimate leg proportions from a neutral standing pose calibration.
+    Raises ValueError if landmarks are invalid/non-finite or segments are unrealistically short/long.
     """
-    hip_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(hip_mp), waist_yaw)
-    knee_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(knee_mp), waist_yaw)
-    ankle_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(ankle_mp), waist_yaw)
+    if not _are_finite_3d(hip_mp, knee_mp, ankle_mp):
+        raise ValueError(f"Non-finite or malformed landmarks for {side} leg calibration")
 
-    thigh_len = np.linalg.norm(knee_r - hip_r)
-    shank_len = np.linalg.norm(ankle_r - knee_r)
-    hip_offset_y = abs(hip_r[1])
-    hip_offset_z = hip_r[2]
+    wy = float(waist_yaw) if (waist_yaw is not None and np.isfinite(waist_yaw)) else 0.0
+    hip_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(hip_mp), wy)
+    knee_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(knee_mp), wy)
+    ankle_r = apply_waist_yaw_compensation(mediapipe_to_robot_point(ankle_mp), wy)
+
+    thigh_len = float(np.linalg.norm(knee_r - hip_r))
+    shank_len = float(np.linalg.norm(ankle_r - knee_r))
+    if (thigh_len < MIN_LEG_SEGMENT_LEN or thigh_len > MAX_LEG_SEGMENT_LEN
+            or shank_len < MIN_LEG_SEGMENT_LEN or shank_len > MAX_LEG_SEGMENT_LEN):
+        raise ValueError(
+            f"Unrealistic {side} leg calibration lengths: thigh={thigh_len:.3f}m, shank={shank_len:.3f}m"
+        )
+
+    hip_offset_y = float(abs(hip_r[1]))
+    hip_offset_z = float(hip_r[2])
 
     return LegProportions(
         hip_to_knee=thigh_len,
@@ -618,12 +708,10 @@ if __name__ == "__main__":
     print(f"FK verification: {fk_pos_left}")
     print(f"Error: {np.linalg.norm(fk_pos_left - neutral_foot_left):.6f}m")
 
-    # Test 2: Knee bend (squat)
+    # Test 2: Knee bend (squat - pelvis lowers so foot rises +0.18m relative to pelvis)
     print("\n=== Test 2: Knee Bend (Squat) ===")
-    hip_lowered = R_HIP_PITCH_POS + np.array([0.0, 0.0, -0.2])
-    foot_squat = hip_lowered + (neutral_foot - R_HIP_PITCH_POS)
-    print(f"Hip lowered to: {hip_lowered}")
-    print(f"Foot target: {foot_squat}")
+    foot_squat = neutral_foot + np.array([0.0, 0.0, 0.18])
+    print(f"Foot target (relative lift for fixed pelvis squat): {foot_squat}")
 
     targets_squat = solve_leg_ik_numerical(
         target_foot_pos=foot_squat,
@@ -636,9 +724,9 @@ if __name__ == "__main__":
     fk_squat = forward_kinematics_leg(targets_squat, "right")
     print(f"FK: {fk_squat}, target: {foot_squat}, error: {np.linalg.norm(fk_squat - foot_squat):.6f}m")
 
-    # Test 3: Leg raise forward
+    # Test 3: Leg raise forward (reachable within +-1.0 rad hip pitch limit)
     print("\n=== Test 3: Leg Raise Forward ===")
-    foot_forward = R_HIP_PITCH_POS + np.array([0.3, 0.0, -0.4])
+    foot_forward = R_HIP_PITCH_POS + np.array([0.25, -0.054, -0.52])
     targets_raise = solve_leg_ik_numerical(
         target_foot_pos=foot_forward,
         side="right",
@@ -666,9 +754,9 @@ if __name__ == "__main__":
     fk_side = forward_kinematics_leg(targets_side, "right")
     print(f"FK: {fk_side}, target: {foot_side}, error: {np.linalg.norm(fk_side - foot_side):.6f}m")
 
-    # Test 5: Left leg mirror
+    # Test 5: Left leg mirror (reachable within +-1.0 rad hip pitch limit)
     print("\n=== Test 5: Left Leg Mirror ===")
-    foot_left_raise = L_HIP_PITCH_POS + np.array([0.3, 0.0, -0.4])
+    foot_left_raise = L_HIP_PITCH_POS + np.array([0.25, 0.054, -0.52])
     targets_left_raise = solve_leg_ik_numerical(
         target_foot_pos=foot_left_raise,
         side="left",

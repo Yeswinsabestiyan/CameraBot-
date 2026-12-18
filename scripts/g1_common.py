@@ -2,6 +2,7 @@
 Shared constants, MuJoCo G1 controller, 3D pose-to-joint mapping, and calibration utilities
 for CameraBot Part 1.
 """
+import copy
 import json
 import os
 import urllib.request
@@ -15,48 +16,88 @@ import numpy as np
 _IK_AVAILABLE = None
 _IK_IMPORT_ERROR = None
 
+
+def _raise_ik_unavailable(*args, **kwargs):
+    detail = f": {_IK_IMPORT_ERROR}" if _IK_IMPORT_ERROR else ""
+    raise RuntimeError(f"IK solver not available{detail}")
+
+
+def _assign_ik_stubs():
+    global LegProportions, LegIKSolver
+    global solve_leg_ik_numerical, forward_kinematics_leg, forward_kinematics_leg_full
+    global estimate_leg_proportions_from_landmarks, compute_ik_leg_targets
+    global get_ik_joint_names, get_direct_joint_names
+    global mediapipe_to_robot_point, apply_waist_yaw_compensation
+    LegProportions = None
+    LegIKSolver = None
+    solve_leg_ik_numerical = _raise_ik_unavailable
+    forward_kinematics_leg = _raise_ik_unavailable
+    forward_kinematics_leg_full = _raise_ik_unavailable
+    estimate_leg_proportions_from_landmarks = _raise_ik_unavailable
+    compute_ik_leg_targets = _raise_ik_unavailable
+    get_ik_joint_names = _raise_ik_unavailable
+    get_direct_joint_names = _raise_ik_unavailable
+    mediapipe_to_robot_point = _raise_ik_unavailable
+    apply_waist_yaw_compensation = _raise_ik_unavailable
+
+
 def _check_ik_available():
     """Lazily check if IK solver is available (avoids circular import with g1_ik_solver)."""
-    global _IK_AVAILABLE, _IK_IMPORT_ERROR, LegProportions, LegIKSolver
+    global _IK_AVAILABLE, _IK_IMPORT_ERROR
+    global LegProportions, LegIKSolver
+    global solve_leg_ik_numerical, forward_kinematics_leg, forward_kinematics_leg_full
+    global estimate_leg_proportions_from_landmarks, compute_ik_leg_targets
+    global get_ik_joint_names, get_direct_joint_names
+    global mediapipe_to_robot_point, apply_waist_yaw_compensation
     if _IK_AVAILABLE is not None:
         return _IK_AVAILABLE
     try:
         from g1_ik_solver import (
-            LegProportions,
-            LegIKSolver,
-            solve_leg_ik_numerical,
-            forward_kinematics_leg,
-            forward_kinematics_leg_full,
-            estimate_leg_proportions_from_landmarks,
-            compute_ik_leg_targets,
-            get_ik_joint_names,
-            get_direct_joint_names,
-            mediapipe_to_robot_point,
-            apply_waist_yaw_compensation,
+            LegProportions as _LegProportions,
+            LegIKSolver as _LegIKSolver,
+            solve_leg_ik_numerical as _solve_leg_ik_numerical,
+            forward_kinematics_leg as _forward_kinematics_leg,
+            forward_kinematics_leg_full as _forward_kinematics_leg_full,
+            estimate_leg_proportions_from_landmarks as _estimate_leg_proportions_from_landmarks,
+            compute_ik_leg_targets as _compute_ik_leg_targets,
+            get_ik_joint_names as _get_ik_joint_names,
+            get_direct_joint_names as _get_direct_joint_names,
+            mediapipe_to_robot_point as _mediapipe_to_robot_point,
+            apply_waist_yaw_compensation as _apply_waist_yaw_compensation,
         )
+        LegProportions = _LegProportions
+        LegIKSolver = _LegIKSolver
+        solve_leg_ik_numerical = _solve_leg_ik_numerical
+        forward_kinematics_leg = _forward_kinematics_leg
+        forward_kinematics_leg_full = _forward_kinematics_leg_full
+        estimate_leg_proportions_from_landmarks = _estimate_leg_proportions_from_landmarks
+        compute_ik_leg_targets = _compute_ik_leg_targets
+        get_ik_joint_names = _get_ik_joint_names
+        get_direct_joint_names = _get_direct_joint_names
+        mediapipe_to_robot_point = _mediapipe_to_robot_point
+        apply_waist_yaw_compensation = _apply_waist_yaw_compensation
         _IK_AVAILABLE = True
+        _IK_IMPORT_ERROR = None
         return True
-    except ImportError as _exc:
+    except Exception as _exc:
         _IK_AVAILABLE = False
-        _IK_IMPORT_ERROR = str(_exc)
-        # Define stubs for type checking
-        LegProportions = None
-        LegIKSolver = None
+        _IK_IMPORT_ERROR = f"Failed to import g1_ik_solver: {_exc}"
+        _assign_ik_stubs()
         return False
 
 
-# Stubs for type checking (will be replaced if IK becomes available)
+# Stubs for type checking / uninitialized fallback (replaced when _check_ik_available() succeeds)
 LegProportions = None
 LegIKSolver = None
-def solve_leg_ik_numerical(*args, **kwargs): raise RuntimeError("IK solver not available")
-def forward_kinematics_leg(*args, **kwargs): raise RuntimeError("IK solver not available")
-def forward_kinematics_leg_full(*args, **kwargs): raise RuntimeError("IK solver not available")
-def estimate_leg_proportions_from_landmarks(*args, **kwargs): raise RuntimeError("IK solver not available")
-def compute_ik_leg_targets(*args, **kwargs): raise RuntimeError("IK solver not available")
-def get_ik_joint_names(*args, **kwargs): raise RuntimeError("IK solver not available")
-def get_direct_joint_names(*args, **kwargs): raise RuntimeError("IK solver not available")
-def mediapipe_to_robot_point(*args, **kwargs): raise RuntimeError("IK solver not available")
-def apply_waist_yaw_compensation(*args, **kwargs): raise RuntimeError("IK solver not available")
+solve_leg_ik_numerical = _raise_ik_unavailable
+forward_kinematics_leg = _raise_ik_unavailable
+forward_kinematics_leg_full = _raise_ik_unavailable
+estimate_leg_proportions_from_landmarks = _raise_ik_unavailable
+compute_ik_leg_targets = _raise_ik_unavailable
+get_ik_joint_names = _raise_ik_unavailable
+get_direct_joint_names = _raise_ik_unavailable
+mediapipe_to_robot_point = _raise_ik_unavailable
+apply_waist_yaw_compensation = _raise_ik_unavailable
 
 # ===================== PROJECT PATHS =====================
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -911,11 +952,37 @@ DEFAULT_IK_LEG_CALIBRATION = {
 }
 
 
-def load_ik_leg_calibration(calibration_file=IK_LEG_CALIBRATION_FILE):
+def _validate_ik_leg_side_data(side_data, side):
+    """Validate and sanitize one side's IK calibration dictionary."""
+    base = dict(DEFAULT_IK_LEG_CALIBRATION[side])
+    if not isinstance(side_data, dict):
+        return base, False
+    htk = side_data.get("hip_to_knee")
+    kta = side_data.get("knee_to_ankle")
+    try:
+        htk_f = float(htk)
+        kta_f = float(kta)
+        hy_f = float(side_data.get("hip_offset_y", base["hip_offset_y"]))
+        hz_f = float(side_data.get("hip_offset_z", base["hip_offset_z"]))
+    except (TypeError, ValueError):
+        return base, False
+    if (not np.isfinite(htk_f) or not np.isfinite(kta_f) or not np.isfinite(hy_f) or not np.isfinite(hz_f)
+            or htk_f < 0.05 or htk_f > 1.50 or kta_f < 0.05 or kta_f > 1.50):
+        return base, False
+    return {
+        "hip_to_knee": htk_f,
+        "knee_to_ankle": kta_f,
+        "hip_offset_y": abs(hy_f),
+        "hip_offset_z": hz_f,
+    }, True
+
+
+def load_ik_leg_calibration(calibration_file=IK_LEG_CALIBRATION_FILE, verbose=True):
     """Load IK leg proportions from JSON, safely falling back to defaults on error."""
-    defaults = dict(DEFAULT_IK_LEG_CALIBRATION)
+    defaults = copy.deepcopy(DEFAULT_IK_LEG_CALIBRATION)
     if not os.path.exists(calibration_file):
-        print(f"[IK LEG CALIBRATION] No calibration file at {calibration_file}; using defaults.")
+        if verbose:
+            print(f"[IK LEG CALIBRATION] No calibration file at {calibration_file}; using defaults.")
         return defaults
 
     try:
@@ -926,12 +993,10 @@ def load_ik_leg_calibration(calibration_file=IK_LEG_CALIBRATION_FILE):
 
         for side in ("right", "left"):
             if side in data:
-                for key in DEFAULT_IK_LEG_CALIBRATION[side]:
-                    if key in data[side]:
-                        val = float(data[side][key])
-                        if not np.isfinite(val):
-                            raise ValueError(f"Non-finite value for {side}.{key}: {val}")
-                        defaults[side][key] = val
+                sanitized, ok = _validate_ik_leg_side_data(data[side], side)
+                if not ok:
+                    raise ValueError(f"Invalid leg proportion values for {side}")
+                defaults[side] = sanitized
 
         print(f"[IK LEG CALIBRATION] Loaded from {calibration_file}")
         for side in ("right", "left"):
@@ -940,19 +1005,25 @@ def load_ik_leg_calibration(calibration_file=IK_LEG_CALIBRATION_FILE):
         return defaults
     except Exception as exc:
         print(f"[IK LEG CALIBRATION] Invalid file at {calibration_file} ({exc}); using defaults.")
-        return dict(DEFAULT_IK_LEG_CALIBRATION)
+        return copy.deepcopy(DEFAULT_IK_LEG_CALIBRATION)
 
 
 def save_ik_leg_calibration(calibration, calibration_file=IK_LEG_CALIBRATION_FILE):
-    """Save IK leg proportions to JSON."""
-    clean_cal = dict(DEFAULT_IK_LEG_CALIBRATION)
+    """Save IK leg proportions to JSON after validating lengths."""
+    if not isinstance(calibration, dict):
+        print("[IK LEG CALIBRATION] Failed to save: calibration must be a dict")
+        return False
+
+    clean_cal = copy.deepcopy(DEFAULT_IK_LEG_CALIBRATION)
     for side in ("right", "left"):
-        for key in DEFAULT_IK_LEG_CALIBRATION[side]:
-            val = float(calibration.get(side, {}).get(key, DEFAULT_IK_LEG_CALIBRATION[side][key]))
-            if not np.isfinite(val):
-                print(f"[IK LEG CALIBRATION] Failed to save: non-finite value for {side}.{key}")
-                return False
-            clean_cal[side][key] = val
+        if side not in calibration or not isinstance(calibration[side], dict):
+            print(f"[IK LEG CALIBRATION] Failed to save: missing or invalid '{side}' entry")
+            return False
+        sanitized, ok = _validate_ik_leg_side_data(calibration[side], side)
+        if not ok:
+            print(f"[IK LEG CALIBRATION] Failed to save: invalid proportion values for '{side}'")
+            return False
+        clean_cal[side] = sanitized
 
     try:
         abs_file = os.path.abspath(calibration_file)
@@ -969,59 +1040,83 @@ def save_ik_leg_calibration(calibration, calibration_file=IK_LEG_CALIBRATION_FIL
         return False
 
 
-def compute_ik_leg_calibration_offsets(landmarks, waist_yaw=0.0):
+def _extract_finite_leg_points(landmarks, indices):
+    if landmarks is None or len(landmarks) <= max(indices):
+        return None
+    pts = []
+    for idx in indices:
+        lm = landmarks[idx]
+        if lm is None or lm.x is None or lm.y is None or lm.z is None:
+            return None
+        pt = np.array([float(lm.x), float(lm.y), float(lm.z)], dtype=float)
+        if not np.all(np.isfinite(pt)):
+            return None
+        pts.append(pt)
+    return tuple(pts)
+
+
+def compute_ik_leg_calibration_offsets(
+    landmarks,
+    waist_yaw=0.0,
+    existing_calibration=None,
+    valid_right=True,
+    valid_left=True,
+):
     """
     Compute IK leg proportions from a neutral standing pose calibration.
 
-    User stands straight, we measure the 3D landmark positions and compute
-    the actual limb lengths in robot frame.
-
-    Returns dict with 'right' and 'left' LegProportions data.
+    Validates landmarks per leg independently. If only one leg is valid and
+    `existing_calibration` is supplied, preserves the previous values for the other leg.
+    Raises RuntimeError if IK solver is unavailable or ValueError if no leg can be calibrated.
     """
     if not _check_ik_available():
         raise RuntimeError(f"IK solver not available: {_IK_IMPORT_ERROR}")
 
-    right_props = estimate_leg_proportions_from_landmarks(
-        np.array([landmarks[RIGHT_HIP].x, landmarks[RIGHT_HIP].y, landmarks[RIGHT_HIP].z]),
-        np.array([landmarks[RIGHT_KNEE].x, landmarks[RIGHT_KNEE].y, landmarks[RIGHT_KNEE].z]),
-        np.array([landmarks[RIGHT_ANKLE].x, landmarks[RIGHT_ANKLE].y, landmarks[RIGHT_ANKLE].z]),
-        waist_yaw=waist_yaw,
-        side="right",
-    )
+    out = copy.deepcopy(existing_calibration) if isinstance(existing_calibration, dict) else copy.deepcopy(DEFAULT_IK_LEG_CALIBRATION)
+    for side in ("right", "left"):
+        sanitized, _ = _validate_ik_leg_side_data(out.get(side), side)
+        out[side] = sanitized
 
-    left_props = estimate_leg_proportions_from_landmarks(
-        np.array([landmarks[LEFT_HIP].x, landmarks[LEFT_HIP].y, landmarks[LEFT_HIP].z]),
-        np.array([landmarks[LEFT_KNEE].x, landmarks[LEFT_KNEE].y, landmarks[LEFT_KNEE].z]),
-        np.array([landmarks[LEFT_ANKLE].x, landmarks[LEFT_ANKLE].y, landmarks[LEFT_ANKLE].z]),
-        waist_yaw=waist_yaw,
-        side="left",
-    )
+    calibrated_any = False
+    for side, indices, flag in (
+        ("right", (RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE), valid_right),
+        ("left", (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE), valid_left),
+    ):
+        if not flag:
+            continue
+        pts = _extract_finite_leg_points(landmarks, indices)
+        if pts is None:
+            continue
+        try:
+            props = estimate_leg_proportions_from_landmarks(
+                pts[0], pts[1], pts[2], waist_yaw=waist_yaw, side=side
+            )
+        except ValueError:
+            continue
+        out[side] = {
+            "hip_to_knee": float(props.hip_to_knee),
+            "knee_to_ankle": float(props.knee_to_ankle),
+            "hip_offset_y": float(props.hip_offset_y),
+            "hip_offset_z": float(props.hip_offset_z),
+        }
+        calibrated_any = True
 
-    return {
-        "right": {
-            "hip_to_knee": right_props.hip_to_knee,
-            "knee_to_ankle": right_props.knee_to_ankle,
-            "hip_offset_y": right_props.hip_offset_y,
-            "hip_offset_z": right_props.hip_offset_z,
-        },
-        "left": {
-            "hip_to_knee": left_props.hip_to_knee,
-            "knee_to_ankle": left_props.knee_to_ankle,
-            "hip_offset_y": left_props.hip_offset_y,
-            "hip_offset_z": left_props.hip_offset_z,
-        },
-    }
+    if not calibrated_any:
+        raise ValueError("Cannot compute IK leg calibration: no leg had valid finite landmarks.")
+
+    return out
 
 
 def get_ik_leg_proportions(calibration_data=None, side="right"):
-    """Get LegProportions object from calibration data or defaults."""
+    """Get validated LegProportions object from calibration data or defaults."""
     if not _check_ik_available():
         raise RuntimeError(f"IK solver not available: {_IK_IMPORT_ERROR}")
 
     if calibration_data is None:
-        calibration_data = load_ik_leg_calibration()
+        calibration_data = load_ik_leg_calibration(verbose=False)
 
-    side_data = calibration_data.get(side, DEFAULT_IK_LEG_CALIBRATION[side])
+    raw_side = calibration_data.get(side) if isinstance(calibration_data, dict) else None
+    side_data, _ = _validate_ik_leg_side_data(raw_side, side)
     return LegProportions(
         hip_to_knee=side_data["hip_to_knee"],
         knee_to_ankle=side_data["knee_to_ankle"],
@@ -1036,9 +1131,12 @@ def map_legs_to_joints_ik(
     waist_yaw=0.0,
     ik_solvers=None,
     calibration_data=None,
+    valid_right=True,
+    valid_left=True,
+    apply_smoothing=True,
 ):
     """
-    Map 3D MediaPipe landmarks to G1 leg targets using IK (both legs).
+    Map 3D MediaPipe landmarks to G1 leg targets using IK for valid legs independently.
 
     Args:
         landmarks: MediaPipe world landmarks
@@ -1046,50 +1144,57 @@ def map_legs_to_joints_ik(
         waist_yaw: Torso yaw compensation
         ik_solvers: Tuple of (right_solver, left_solver) or None to create new
         calibration_data: IK leg calibration data from load_ik_leg_calibration()
+        valid_right: Whether right leg landmarks should be solved
+        valid_left: Whether left leg landmarks should be solved
+        apply_smoothing: Whether LegIKSolver applies internal EMA/rate-limiting
 
     Returns:
-        Dict of joint targets for all 12 leg joints, ik_solvers tuple
+        (targets_dict_for_valid_joints, (right_solver, left_solver))
     """
     if not _check_ik_available():
         raise RuntimeError(f"IK solver not available: {_IK_IMPORT_ERROR}")
 
     if calibration_data is None:
-        calibration_data = load_ik_leg_calibration()
+        calibration_data = load_ik_leg_calibration(verbose=False)
 
     right_props = get_ik_leg_proportions(calibration_data, "right")
     left_props = get_ik_leg_proportions(calibration_data, "left")
 
-    right_solver, left_solver = None, None
+    right_solver, left_solver = (None, None)
     if ik_solvers is not None:
         right_solver, left_solver = ik_solvers
 
     if right_solver is None:
         right_solver = LegIKSolver("right", right_props)
+    else:
+        right_solver.update_proportions(right_props, preserve_state=True)
+
     if left_solver is None:
         left_solver = LegIKSolver("left", left_props)
+    else:
+        left_solver.update_proportions(left_props, preserve_state=True)
 
-    # Right leg
-    hip_mp_r = np.array([landmarks[RIGHT_HIP].x, landmarks[RIGHT_HIP].y, landmarks[RIGHT_HIP].z])
-    knee_mp_r = np.array([landmarks[RIGHT_KNEE].x, landmarks[RIGHT_KNEE].y, landmarks[RIGHT_KNEE].z])
-    ankle_mp_r = np.array([landmarks[RIGHT_ANKLE].x, landmarks[RIGHT_ANKLE].y, landmarks[RIGHT_ANKLE].z])
-
-    # Left leg
-    hip_mp_l = np.array([landmarks[LEFT_HIP].x, landmarks[LEFT_HIP].y, landmarks[LEFT_HIP].z])
-    knee_mp_l = np.array([landmarks[LEFT_KNEE].x, landmarks[LEFT_KNEE].y, landmarks[LEFT_KNEE].z])
-    ankle_mp_l = np.array([landmarks[LEFT_ANKLE].x, landmarks[LEFT_ANKLE].y, landmarks[LEFT_ANKLE].z])
-
-    # Compute targets
-    right_targets = right_solver.compute_targets(hip_mp_r, knee_mp_r, ankle_mp_r, waist_yaw)
-    left_targets = left_solver.compute_targets(hip_mp_l, knee_mp_l, ankle_mp_l, waist_yaw)
-
-    # Apply joint limits from MJCF
     targets = {}
-    for name, val in right_targets.items():
-        low, high = joint_ranges[name]
-        targets[name] = float(np.clip(val, low, high))
-    for name, val in left_targets.items():
-        low, high = joint_ranges[name]
-        targets[name] = float(np.clip(val, low, high))
+
+    if valid_right:
+        pts_r = _extract_finite_leg_points(landmarks, (RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE))
+        if pts_r is not None:
+            right_targets = right_solver.compute_targets(
+                pts_r[0], pts_r[1], pts_r[2], waist_yaw, apply_smoothing=apply_smoothing
+            )
+            for name, val in right_targets.items():
+                low, high = joint_ranges[name]
+                targets[name] = float(np.clip(val, low, high))
+
+    if valid_left:
+        pts_l = _extract_finite_leg_points(landmarks, (LEFT_HIP, LEFT_KNEE, LEFT_ANKLE))
+        if pts_l is not None:
+            left_targets = left_solver.compute_targets(
+                pts_l[0], pts_l[1], pts_l[2], waist_yaw, apply_smoothing=apply_smoothing
+            )
+            for name, val in left_targets.items():
+                low, high = joint_ranges[name]
+                targets[name] = float(np.clip(val, low, high))
 
     return targets, (right_solver, left_solver)
 

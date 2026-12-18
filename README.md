@@ -40,17 +40,22 @@ P4_camerabot/
 │   ├── g1_23dof.xml                   # Fixed-base Unitree G1 23-DOF + dual Dex1 grippers MJCF
 │   └── meshes/                        # G1 and Dex1 STL mesh assets
 ├── config/
-│   ├── neutral_pose.json              # Saved bilateral neutral pose offsets (auto-created)
-│   └── hand_calibration.json          # Saved per-hand open/fist closedness calibration (auto-created)
+│   ├── neutral_pose.json              # Saved bilateral arm neutral pose offsets (auto-created)
+│   ├── hand_calibration.json          # Saved per-hand open/fist closedness calibration (auto-created)
+│   ├── waist_calibration.json         # Saved waist neutral yaw calibration (auto-created)
+│   ├── leg_calibration.json           # Saved direct-mode leg neutral offsets (auto-created)
+│   └── ik_leg_calibration.json        # Saved IK-mode human leg proportions (auto-created)
 ├── recordings/                        # Saved bilateral CSV tracking sessions (auto-created, gitignored)
 ├── scripts/
-│   ├── g1_common.py                   # Shared paths, G1 controller, bilateral mapping, hand math, calibration I/O
-│   ├── pose_to_mujoco.py              # Live bilateral webcam pose + hand tracking -> MuJoCo G1 + CSV recording
+│   ├── g1_common.py                   # Shared paths, G1 controller, bilateral mapping, hand/waist/leg math, calibration I/O
+│   ├── g1_ik_solver.py                # Numerical 6-DOF Damped Least Squares IK solver for G1 legs
+│   ├── pose_to_mujoco.py              # Live webcam pose + hand + waist + leg tracking -> MuJoCo G1 + CSV recording
 │   ├── keyboard_control_both_arms.py  # Manual keyboard control for both arms + both Dex1 grippers
 │   ├── keyboard_control_right_arm.py  # Manual keyboard control for right arm + right Dex1 gripper
-│   ├── replay_session.py              # Replay recorded bilateral (or Part 1) CSV sessions in MuJoCo
+│   ├── replay_session.py              # Replay recorded bilateral/IK/Part 1 CSV sessions in MuJoCo
 │   ├── webcam_pose_tracker.py         # Standalone webcam pose + right-arm angle preview
-│   ├── test_pose_mapping.py           # Automated validation suite (A-V)
+│   ├── test_pose_mapping.py           # Automated validation suite (arms, hands, waist, direct legs, accuracy)
+│   ├── test_g1_ik_solver.py           # Dedicated automated validation suite for 6-DOF IK leg tracking
 │   ├── verify_model_viewer.py         # Mesh, actuator, joint limit & stability check
 │   ├── test_g1_load.py                # Quick MJCF inspection script
 │   ├── pose_landmarker_full.task      # MediaPipe Pose Landmarker Full model (default)
@@ -149,19 +154,39 @@ For accurate, low-jitter MediaPipe pose, hand, and leg tracking:
 - **Line of sight:** Avoid furniture, overlapping objects, or body parts blocking landmarks (such as elbows or wrists behind the torso).
 
 ### Launching Webcam Tracking and MuJoCo Control
-Stand facing your webcam under the conditions above, then run:
+Stand facing your webcam under the conditions above, then run either leg-tracking mode:
 
-```powershell
-python scripts\pose_to_mujoco.py
-```
+- **Direct leg-mapping mode (default):** Maps hip pitch, hip roll, and knee directly from segment angles (3 active DOFs/leg).
+  ```powershell
+  python scripts\pose_to_mujoco.py
+  # Explicit form:
+  python scripts\pose_to_mujoco.py --leg-mode direct
+  ```
+- **6-DOF IK leg-tracking mode:** Uses Damped Least Squares Inverse Kinematics (`scripts/g1_ik_solver.py`) scaled by calibrated human thigh/shin proportions to drive all 6 joints per leg (`hip_pitch`, `hip_roll`, `hip_yaw`, `knee`, `ankle_pitch`, `ankle_roll`).
+  ```powershell
+  python scripts\pose_to_mujoco.py --leg-mode ik
+  ```
 
-(Optional: start recording immediately with `python scripts\pose_to_mujoco.py --record`.)
+Optional flags:
+- `--record`: start CSV session recording immediately.
+- `--waist`: unlock live waist yaw tracking at startup (otherwise locked neutral `0.0 rad` until `'T'` is pressed).
+- `--pose-model {lite,full,heavy}`: choose the MediaPipe Pose Landmarker variant (default: `full`).
 
 To preview right-arm webcam landmark detection without MuJoCo:
 
 ```powershell
 python scripts\webcam_pose_tracker.py
 ```
+
+**Live webcam & MuJoCo keyboard controls:**
+- `C`: Calibrate neutral standing pose for **both arms** (`config/neutral_pose.json`).
+- `O` / `F`: Capture 1-second multi-frame **open hand** / **fist** calibration (`config/hand_calibration.json`).
+- `T`: Toggle live **waist yaw** tracking & torso compensation on/off (`locked neutral` vs `live`).
+- `W`: Calibrate **waist yaw** neutral offset (`config/waist_calibration.json`).
+- `L`: Calibrate **direct-mode legs** (`config/leg_calibration.json`), or triggers IK proportion calibration when running `--leg-mode ik`.
+- `I`: Calibrate **IK leg proportions** (`hip_to_knee` and `knee_to_ankle` lengths saved to `config/ik_leg_calibration.json`, IK mode).
+- `R`: Start / stop CSV session recording (`recordings/session_*.csv`).
+- `q` (webcam window) or `ESC` (MuJoCo viewer): Exit.
 
 **Live bilateral tracking features:**
 - **Independent arm visibility & HUD:** Right arm skeleton/HUD renders green when tracking (`R Pitch / Roll / Elbow`), left arm renders cyan (`L Pitch / Roll / Elbow`), and either arm turns red (`RIGHT: TRACKING LOST` / `LEFT: TRACKING LOST`) independently if hidden.
@@ -184,6 +209,12 @@ python scripts\webcam_pose_tracker.py
 1. While `pose_to_mujoco.py` is tracking your hand(s), hold one or both hands **open** and press `O` (in either the webcam window or MuJoCo viewer) to capture open-hand calibration.
 2. Close one or both hands into a **fist** and press `F` to capture fist calibration.
 3. Calibration updates independently for whichever hand(s) are currently detected and persists to `config/hand_calibration.json`.
+
+### IK Leg-Proportion Calibration (`I` key in `--leg-mode ik`)
+1. Launch `python scripts\pose_to_mujoco.py --leg-mode ik` and stand **2.0–2.5 m** back so your **shoulders, hips, knees, and ankles** are clearly inside the webcam frame (`TRACKING` on HUD).
+2. Stand naturally upright facing the camera with both legs visible and feet shoulder-width apart.
+3. Press `I` (or `L`) in either the MuJoCo viewer or webcam window.
+4. Your human thigh (`hip -> knee`) and shin (`knee -> ankle`) lengths are measured, saved to `config/ik_leg_calibration.json`, and applied smoothly to scale your leg motion into G1 geometry without sudden jumps.
 
 Saved calibrations load automatically on startup; missing or malformed files fall back safely to defaults.
 
@@ -219,12 +250,14 @@ python scripts\replay_session.py --headless
   ```powershell
   python scripts\test_g1_load.py
   python scripts\test_pose_mapping.py
+  python scripts\test_g1_ik_solver.py
   python scripts\verify_model_viewer.py
   ```
 
 ## 13. Current Limitations
 
-- **Fixed-base standing:** The G1 pelvis is fixed to the world (`pos="0 0 0.793"`) so the robot remains upright while focusing on upper-body teleoperation (waist yaw, leg tracking, and balancing are not implemented yet).
-- **Unobservable DOFs:** With 3 tracked landmarks per arm (shoulder, elbow, wrist), `shoulder_yaw_joint` and `wrist_roll_joint` on both arms are held at `0.0 rad` during webcam tracking (all remain controllable via keyboard in `keyboard_control_both_arms.py`).
+- **Fixed-base pelvis (no dynamic locomotion or balance):** The G1 pelvis is fixed in space (`pos="0 0 0.793"`) so the robot cannot fall over or step across the floor while tracking upper-body and lower-body leg motions relative to the pelvis. Squatting, knee bending, and leg raises reproduce relative hip-to-foot kinematics rather than whole-body CoM balance or walking.
+- **Unobservable arm DOFs:** With 3 tracked landmarks per arm (shoulder, elbow, wrist) plus elbow-to-wrist plane hints, `wrist_roll_joint` on both arms is held at `0.0 rad` during webcam tracking (all remain controllable via keyboard in `keyboard_control_both_arms.py`).
+- **Monocular 2D/3D webcam depth ambiguity:** Because MediaPipe estimates 3D depth from a single monocular camera, full-body leg tracking requires hips, knees, and ankles to stay inside the camera frame (`2.0–2.5 m`).
 - **Grippers:** Both Dex1 grippers are integrated and controlled live by webcam hand tracking (with keyboard control via `keyboard_control_both_arms.py` / `keyboard_control_right_arm.py` as well).
-- **No self-collision avoidance:** Body-collision and joint-velocity safety limits are not yet enforced during live webcam tracking.
+- **No self-collision avoidance:** Body-collision and self-contact torques are not filtered automatically during live webcam teleoperation.

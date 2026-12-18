@@ -192,17 +192,21 @@ def load_recording(csv_path):
                     waist_target = float(np.clip(parsed_waist, -WAIST_YAW_LIMIT, WAIST_YAW_LIMIT))
                     last_valid_waist = waist_target
 
-            # Parse optional leg targets (Stage 4 format), holding last valid
+            # Parse optional leg targets (Stage 4 direct or IK 6-DOF format), holding last valid
             right_leg_targets = {name: 0.0 for name in RIGHT_LEG_JOINTS}
             left_leg_targets = {name: 0.0 for name in LEFT_LEG_JOINTS}
             if has_right_leg:
+                right_leg_col_map = (
+                    ("right_hip_pitch_joint", "target_right_hip_pitch_rad"),
+                    ("right_hip_roll_joint", "target_right_hip_roll_rad"),
+                    ("right_hip_yaw_joint", "target_right_hip_yaw_rad"),
+                    ("right_knee_joint", "target_right_knee_rad"),
+                    ("right_ankle_pitch_joint", "target_right_ankle_pitch_rad"),
+                    ("right_ankle_roll_joint", "target_right_ankle_roll_rad"),
+                )
                 right_leg_targets = {
-                    "right_hip_pitch_joint": _safe_float(row.get("target_right_hip_pitch_rad")),
-                    "right_hip_roll_joint": _safe_float(row.get("target_right_hip_roll_rad")),
-                    "right_hip_yaw_joint": _safe_float(row.get("target_right_hip_yaw_rad")),
-                    "right_knee_joint": _safe_float(row.get("target_right_knee_rad")),
-                    "right_ankle_pitch_joint": _safe_float(row.get("target_right_ankle_pitch_rad")),
-                    "right_ankle_roll_joint": _safe_float(row.get("target_right_ankle_roll_rad")),
+                    joint_name: (_safe_float(row.get(col)) if col in fieldnames else 0.0)
+                    for joint_name, col in right_leg_col_map
                 }
                 if any(v is None or not np.isfinite(v) for v in right_leg_targets.values()):
                     right_leg_targets = dict(last_valid_right_leg) if last_valid_right_leg is not None else \
@@ -211,13 +215,17 @@ def load_recording(csv_path):
                     last_valid_right_leg = dict(right_leg_targets)
 
             if has_left_leg:
+                left_leg_col_map = (
+                    ("left_hip_pitch_joint", "target_left_hip_pitch_rad"),
+                    ("left_hip_roll_joint", "target_left_hip_roll_rad"),
+                    ("left_hip_yaw_joint", "target_left_hip_yaw_rad"),
+                    ("left_knee_joint", "target_left_knee_rad"),
+                    ("left_ankle_pitch_joint", "target_left_ankle_pitch_rad"),
+                    ("left_ankle_roll_joint", "target_left_ankle_roll_rad"),
+                )
                 left_leg_targets = {
-                    "left_hip_pitch_joint": _safe_float(row.get("target_left_hip_pitch_rad")),
-                    "left_hip_roll_joint": _safe_float(row.get("target_left_hip_roll_rad")),
-                    "left_hip_yaw_joint": _safe_float(row.get("target_left_hip_yaw_rad")),
-                    "left_knee_joint": _safe_float(row.get("target_left_knee_rad")),
-                    "left_ankle_pitch_joint": _safe_float(row.get("target_left_ankle_pitch_rad")),
-                    "left_ankle_roll_joint": _safe_float(row.get("target_left_ankle_roll_rad")),
+                    joint_name: (_safe_float(row.get(col)) if col in fieldnames else 0.0)
+                    for joint_name, col in left_leg_col_map
                 }
                 if any(v is None or not np.isfinite(v) for v in left_leg_targets.values()):
                     left_leg_targets = dict(last_valid_left_leg) if last_valid_left_leg is not None else \
@@ -229,6 +237,8 @@ def load_recording(csv_path):
             tracking_right = row.get("right_tracking_status", row.get("tracking_status", "unknown"))
             tracking_left = row.get("left_tracking_status", "unknown")
             tracking_waist = row.get("waist_tracking_status", "unknown") if has_waist else "unknown"
+            tracking_right_leg = row.get("right_leg_tracking_status", "unknown") if has_right_leg else "unknown"
+            tracking_left_leg = row.get("left_leg_tracking_status", "unknown") if has_left_leg else "unknown"
 
             frames.append({
                 "timestamp": float(row["timestamp"]),
@@ -240,6 +250,8 @@ def load_recording(csv_path):
                 "tracking_right": tracking_right,
                 "tracking_left": tracking_left,
                 "tracking_waist": tracking_waist,
+                "tracking_right_leg": tracking_right_leg,
+                "tracking_left_leg": tracking_left_leg,
                 # Hand calibration data (Part 2 enhanced format)
                 "right_hand_open_cal": _safe_float(row.get("right_hand_open_cal")),
                 "right_hand_fist_cal": _safe_float(row.get("right_hand_fist_cal")),
